@@ -192,6 +192,75 @@ class EvalSpecsDirectivesAndCommandTests(unittest.TestCase):
                 f"/opt/miniconda3/envs/testbed/bin/pytest -rA --tb=short -p no:cacheprovider {test_file}",
             )
 
+    def test_extract_patch_target_paths_handles_modify_delete_new_rename_and_dedup(self) -> None:
+        patch_text = "\n".join(
+            [
+                "diff --git a/sympy/combinatorics/tests/test_permutations.py b/sympy/combinatorics/tests/test_permutations.py",
+                "index 111..222 100644",
+                "--- a/sympy/combinatorics/tests/test_permutations.py",
+                "+++ b/sympy/combinatorics/tests/test_permutations.py",
+                "@@ -345,1 +345,5 @@",
+                "diff --git a/tests/data/fixture.json b/tests/data/fixture.json",
+                "--- a/tests/data/fixture.json",
+                "+++ b/tests/data/fixture.json",
+                "@@ -1 +1 @@",
+                "diff --git a/tests/legacy_test.py b/tests/legacy_test.py",
+                "deleted file mode 100644",
+                "--- a/tests/legacy_test.py",
+                "+++ /dev/null",
+                "diff --git a/tests/new_regression.py b/tests/new_regression.py",
+                "new file mode 100644",
+                "index 000..333",
+                "--- /dev/null",
+                "+++ b/tests/new_regression.py",
+                "@@ -0,0 +1,4 @@",
+                "diff --git a/tests/created_by_header_only.py b/tests/created_by_header_only.py",
+                "--- /dev/null",
+                "+++ b/tests/created_by_header_only.py",
+                "@@ -0,0 +1,2 @@",
+                "diff --git a/tests/old_name.py b/tests/renamed_target.py",
+                "similarity index 98%",
+                "rename from tests/old_name.py",
+                "rename to tests/renamed_target.py",
+                "--- a/tests/old_name.py",
+                "+++ b/tests/renamed_target.py",
+                "@@ -1 +1 @@",
+                # Duplicate entry to verify deduplication preserves first-seen order
+                "diff --git a/sympy/combinatorics/tests/test_permutations.py b/sympy/combinatorics/tests/test_permutations.py",
+                "--- a/sympy/combinatorics/tests/test_permutations.py",
+                "+++ b/sympy/combinatorics/tests/test_permutations.py",
+                "@@ -10,1 +10,2 @@",
+            ]
+        )
+        reset_paths, new_paths = eval_specs.extract_patch_target_paths(patch_text)
+        self.assertEqual(
+            reset_paths,
+            [
+                "sympy/combinatorics/tests/test_permutations.py",
+                "tests/data/fixture.json",
+                "tests/legacy_test.py",
+                "tests/old_name.py",
+            ],
+        )
+        self.assertEqual(
+            new_paths,
+            [
+                "tests/new_regression.py",
+                "tests/created_by_header_only.py",
+                "tests/renamed_target.py",
+            ],
+        )
+        # Ensure _extract_modified_py_files reuses _iter_diff_entries cleanly
+        self.assertEqual(
+            eval_specs._extract_modified_py_files(patch_text),
+            [
+                "sympy/combinatorics/tests/test_permutations.py",
+                "tests/new_regression.py",
+                "tests/created_by_header_only.py",
+                "tests/renamed_target.py",
+            ],
+        )
+
 
 class EvalSpecsGradingTests(unittest.TestCase):
     def test_grade_django_single_line_multiline_docstring_py311_and_expected_failure(self) -> None:
@@ -368,6 +437,99 @@ class EvalSpecsGradingTests(unittest.TestCase):
         )
         self.assertTrue(graded_pass["resolved"])
 
+    def test_grade_pytest_truncated_parquet_brackets_and_container_expanded_paths(self) -> None:
+        pytest_7490_out = "\n".join(
+            [
+                "=========================== short test summary info ============================",
+                "PASSED testing/test_skipping.py::TestXFail::test_xfail_raises[TypeError-TypeError-*1 xfailed*]",
+                'PASSED testing/test_skipping.py::TestSkipif::test_skipif_reporting[True, reason="invalid platform"]',
+                "PASSED testing/test_skipping.py::test_new_fix",
+            ]
+        )
+        res_pytest = eval_specs.grade_eval_output(
+            repo="pytest-dev/pytest",
+            output=pytest_7490_out,
+            fail_to_pass=["testing/test_skipping.py::test_new_fix"],
+            pass_to_pass=[
+                "testing/test_skipping.py::TestXFail::test_xfail_raises[TypeError-TypeError-*1",
+                "testing/test_skipping.py::TestSkipif::test_skipif_reporting[True,",
+            ],
+            exit_code=0,
+        )
+        self.assertTrue(res_pytest["resolved"])
+        self.assertEqual(res_pytest["pass_to_pass"]["passed"], 2)
+
+        pylint_6528_out = "\n".join(
+            [
+                "=========================== short test summary info ============================",
+                "PASSED tests/test_self.py::TestCallbackOptions::test_output_of_callback_options[command3-Confidence(name='HIGH', description=]",
+                'PASSED tests/test_self.py::TestRunTC::test_output_file_can_be_combined_with_output_format_option[json-"message": "ok"]',
+                "PASSED tests/test_self.py::TestRunTC::test_stdin[/testbed/tests/mymodule.py-mymodule-/testbed/tests/mymodule.py]",
+                "FAILED tests/test_self.py::TestRunTC::test_stdin[mymodule.py-mymodule-mymodule.py] - AssertionError: sibling failed",
+                "PASSED tests/test_self.py::test_fix",
+            ]
+        )
+        res_pylint = eval_specs.grade_eval_output(
+            repo="pylint-dev/pylint",
+            output=pylint_6528_out,
+            fail_to_pass=["tests/test_self.py::test_fix"],
+            pass_to_pass=[
+                "tests/test_self.py::TestCallbackOptions::test_output_of_callback_options[command3-Confidence(name='HIGH',",
+                'tests/test_self.py::TestRunTC::test_output_file_can_be_combined_with_output_format_option[json-"message":',
+                "tests/test_self.py::TestRunTC::test_stdin[/mymodule.py]",
+            ],
+            exit_code=1,
+        )
+        # Sibling test_stdin[mymodule.py-...] FAILED must NOT match test_stdin[/mymodule.py]!
+        self.assertTrue(res_pylint["resolved"])
+        self.assertEqual(res_pylint["pass_to_pass"]["passed"], 3)
+
+        # Negative guard: closed brackets do NOT trigger prefix fallback
+        closed_out = "\n".join(
+            [
+                "=========================== short test summary info ============================",
+                "PASSED tests/test_self.py::test_fn[a-extra]",
+            ]
+        )
+        res_closed = eval_specs.grade_eval_output(
+            repo="pylint-dev/pylint",
+            output=closed_out,
+            fail_to_pass=["tests/test_self.py::test_fn[a]"],
+            pass_to_pass=[],
+            exit_code=0,
+        )
+        self.assertFalse(res_closed["resolved"])
+        self.assertEqual(res_closed["fail_to_pass"]["missing"], ["tests/test_self.py::test_fn[a]"])
+
+    def test_grade_pytest_truncated_and_expanded_paths_fail_conservatively_on_failure(self) -> None:
+        mixed_out = "\n".join(
+            [
+                "=========================== short test summary info ============================",
+                "PASSED testing/test_skipping.py::TestSkipif::test_skipif_reporting[True, reason='mac']",
+                "FAILED testing/test_skipping.py::TestSkipif::test_skipif_reporting[True, reason='linux'] - AssertionError",
+                "FAILED tests/test_self.py::TestRunTC::test_stdin[/testbed/tests/mymodule.py-alt] - AssertionError",
+                "PASSED tests/test_self.py::test_fix",
+            ]
+        )
+        res = eval_specs.grade_eval_output(
+            repo="pytest-dev/pytest",
+            output=mixed_out,
+            fail_to_pass=["tests/test_self.py::test_fix"],
+            pass_to_pass=[
+                "testing/test_skipping.py::TestSkipif::test_skipif_reporting[True,",
+                "tests/test_self.py::TestRunTC::test_stdin[/mymodule.py]",
+            ],
+            exit_code=1,
+        )
+        self.assertFalse(res["resolved"])
+        self.assertEqual(
+            res["pass_to_pass"]["failed"],
+            [
+                "testing/test_skipping.py::TestSkipif::test_skipif_reporting[True,",
+                "tests/test_self.py::TestRunTC::test_stdin[/mymodule.py]",
+            ],
+        )
+
 
 class BillingAndCircuitBreakerTests(unittest.TestCase):
     def test_parse_billing_summary_handles_ansi_dollar_signs_and_credits(self) -> None:
@@ -494,10 +656,14 @@ class BatchSamplingDryRunAndExecutionTests(unittest.TestCase):
         self.assertEqual(batch_args.concurrency, 2)
         self.assertEqual(batch_args.sandbox_timeout, 780)
         self.assertEqual(batch_args.agent_timeout, 540)
+        self.assertFalse(batch_args.re_eval)
+        self.assertFalse(batch_args.allow_eval_network)
 
         canary_args = modal_canary.build_arg_parser().parse_args([])
         self.assertEqual(canary_args.sandbox_timeout, 780)
         self.assertEqual(canary_args.agent_timeout, 540)
+        self.assertFalse(canary_args.eval_only)
+        self.assertFalse(canary_args.allow_eval_network)
 
     def test_stratified_selection_covers_all_12_repos_deterministically(self) -> None:
         dataset = self._build_12_repo_dataset(per_repo=3)
@@ -762,6 +928,208 @@ class BatchSamplingDryRunAndExecutionTests(unittest.TestCase):
             report_md = (batch_dir / "REPORT.md").read_text(encoding="utf-8")
             self.assertIn("**TRIPPED**", report_md)
 
+    def test_re_eval_targets_subset_preserves_siblings_solver_fields_and_per_repo_network(self) -> None:
+        dataset = self._build_12_repo_dataset(per_repo=1)
+        by_repo = {row["repo"]: row for row in dataset}
+        sympy_inst = by_repo["sympy/sympy"]
+        requests_inst = by_repo["psf/requests"]
+        django_inst = by_repo["django/django"]
+        subset = [sympy_inst, requests_inst, django_inst]
+
+        solver_calls: list[str] = []
+        eval_calls: list[tuple[str, bool, str]] = []
+        eval_lock = threading.Lock()
+
+        def fail_if_solver_called(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            solver_calls.append("called")
+            raise AssertionError("Solver executor must NEVER be called in re_eval mode")
+
+        def fake_eval_executor(
+            instance: dict[str, Any],
+            *,
+            model_patch: str,
+            app: Any,
+            eval_block_network: bool,
+            run_dir: Path,
+        ) -> dict[str, Any]:
+            iid = str(instance["instance_id"])
+            with eval_lock:
+                eval_calls.append((iid, eval_block_network, model_patch))
+            return {
+                "image": f"ghcr.io/epoch-research/swe-bench.eval.x86_64.{iid}:latest",
+                "eval_cmd": "pytest -rA",
+                "eval_elapsed_sec": 7.5,
+                "eval_summary": {
+                    "evaluated": True,
+                    "exit_code": 0,
+                    "runner_exit_zero": True,
+                    "test_directives": [],
+                    "fail_to_pass": {"total": 1, "passed": 1, "failed": [], "missing": []},
+                    "pass_to_pass": {"total": 0, "passed": 0, "failed": [], "missing": []},
+                    "resolved": True,
+                },
+                "resolved": True,
+                "eval_block_network": eval_block_network,
+            }
+
+        billing_ok = lambda: "Metered Cost: $1.00\nCredits: -$1.00\nBilled Cost: $0.00"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            batch_dir = Path(tmp) / "reeval_batch"
+            instances_root = batch_dir / "instances"
+
+            # Pre-populate all 3 instances: sympy & requests unresolved, django already resolved
+            for inst, pre_resolved, solver_rc in (
+                (sympy_inst, False, 124),
+                (requests_inst, False, 0),
+                (django_inst, True, 0),
+            ):
+                iid = inst["instance_id"]
+                inst_dir = instances_root / iid
+                inst_dir.mkdir(parents=True, exist_ok=True)
+                patch_content = f"diff --git a/src.py b/src.py\n# saved patch {iid}\n"
+                (inst_dir / "model.patch").write_text(patch_content, encoding="utf-8")
+                (inst_dir / "enginedge_stdout.log").write_text(
+                    "Phase 1/3 [:locate]\nPhase 2/3 [:reproduce]\nPhase 3/3 [:patch_and_verify]\n",
+                    encoding="utf-8",
+                )
+                (inst_dir / "summary.json").write_text(
+                    json.dumps(
+                        {
+                            "instance_id": iid,
+                            "repo": inst["repo"],
+                            "image": "old-image:latest",
+                            "profile": "custom-prof",
+                            "model": "sonnet-custom",
+                            "model_name_or_path": "dalembert-swe_bench-sonnet-custom",
+                            "model_patch": patch_content,
+                            "max_turns": 60,
+                            "solver_rc": solver_rc,
+                            "solver_elapsed_sec": 321.5,
+                            "eval_elapsed_sec": 99.0,
+                            "audit": {
+                                "phases_seen": ["locate", "reproduce", "patch_and_verify"],
+                                "cloud_osint_hits": [],
+                                "cloud_osint_count": 0,
+                            },
+                            "patch_bytes": len(patch_content),
+                            "eval_cmd": "old-cmd",
+                            "eval_summary": {"evaluated": True, "resolved": pre_resolved},
+                            "resolved": pre_resolved,
+                            "error": None,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            summary = modal_batch.run_batch(
+                subset,
+                batch_dir=batch_dir,
+                batch_name="reeval_batch",
+                re_eval=True,
+                re_eval_instances=f"{sympy_inst['instance_id']},{requests_inst['instance_id']}",
+                allow_network_repos="psf/requests",
+                executor=fail_if_solver_called,
+                eval_executor=fake_eval_executor,
+                billing_fetcher=billing_ok,
+            )
+
+            self.assertEqual(solver_calls, [])
+            self.assertEqual(
+                {(iid, blk) for iid, blk, _ in eval_calls},
+                {
+                    (sympy_inst["instance_id"], True),
+                    (requests_inst["instance_id"], False),
+                },
+            )
+            self.assertEqual(summary["selected_count"], 3)
+            self.assertEqual(summary["completed_count"], 3)
+            self.assertEqual(summary["resumed_count"], 1)
+            self.assertEqual(summary["executed_count"], 2)
+            self.assertEqual(summary["resolved_count"], 3)
+            self.assertEqual(summary["error_count"], 0)
+            self.assertAlmostEqual(summary["pass_at_1"], 1.0)
+
+            # Verify sympy summary preserved solver fields & patch on disk while updating eval fields
+            sympy_saved = json.loads(
+                (instances_root / sympy_inst["instance_id"] / "summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(sympy_saved["profile"], "custom-prof")
+            self.assertEqual(sympy_saved["model"], "sonnet-custom")
+            self.assertEqual(sympy_saved["model_name_or_path"], "dalembert-swe_bench-sonnet-custom")
+            self.assertEqual(sympy_saved["max_turns"], 60)
+            self.assertEqual(sympy_saved["solver_rc"], 124)
+            self.assertEqual(sympy_saved["solver_elapsed_sec"], 321.5)
+            self.assertEqual(
+                sympy_saved["audit"]["phases_seen"], ["locate", "reproduce", "patch_and_verify"]
+            )
+            self.assertTrue(sympy_saved["resolved"])
+            self.assertTrue(sympy_saved["eval_block_network"])
+            self.assertEqual(sympy_saved["eval_elapsed_sec"], 7.5)
+            self.assertEqual(
+                (instances_root / sympy_inst["instance_id"] / "model.patch").read_text(encoding="utf-8"),
+                f"diff --git a/src.py b/src.py\n# saved patch {sympy_inst['instance_id']}\n",
+            )
+            self.assertIn(
+                "Phase 1/3 [:locate]",
+                (instances_root / sympy_inst["instance_id"] / "enginedge_stdout.log").read_text(encoding="utf-8"),
+            )
+
+            # Verify predictions.jsonl, batch_summary.json, and REPORT.md retain all 3 instances
+            pred_lines = (batch_dir / "predictions.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(pred_lines), 3)
+            self.assertEqual(
+                [json.loads(line)["instance_id"] for line in pred_lines],
+                [inst["instance_id"] for inst in subset],
+            )
+            report_md = (batch_dir / "REPORT.md").read_text(encoding="utf-8")
+            self.assertIn("**100.0%** (3/3)", report_md)
+            self.assertIn(django_inst["instance_id"], report_md)
+
+    def test_re_eval_cli_skips_enginedge_check_and_reevaluates_existing_dirs(self) -> None:
+        dataset = self._build_12_repo_dataset(per_repo=1)[:2]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fixture_path = tmp_path / "fixture.jsonl"
+            fixture_path.write_text(
+                "\n".join(json.dumps(r) for r in dataset) + "\n", encoding="utf-8"
+            )
+            batch_dir = tmp_path / "cli_reeval"
+            inst0_dir = batch_dir / "instances" / dataset[0]["instance_id"]
+            inst0_dir.mkdir(parents=True, exist_ok=True)
+            (inst0_dir / "model.patch").write_text("diff --git a/f.py b/f.py\n", encoding="utf-8")
+
+            with mock.patch.object(
+                modal_batch,
+                "run_batch",
+                return_value={
+                    "batch_name": "cli_reeval",
+                    "completed_count": 1,
+                    "selected_count": 2,
+                    "resolved_count": 1,
+                    "pass_at_1": 1.0,
+                    "billing": {"tripped": False},
+                },
+            ) as run_batch_mock:
+                rc = modal_batch.main(
+                    [
+                        "--parquet-path",
+                        str(fixture_path),
+                        "--output-dir",
+                        str(batch_dir),
+                        "--limit",
+                        "2",
+                        "--re-eval",
+                        "--allow-network-repos",
+                        "psf/requests",
+                        "--enginedge-bin",
+                        str(tmp_path / "nonexistent_enginedge"),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(run_batch_mock.call_args.kwargs["re_eval"])
+            self.assertEqual(run_batch_mock.call_args.kwargs["allow_network_repos"], "psf/requests")
+
 
 class ModalCanaryMultiRepoExecutionTests(unittest.TestCase):
     def _make_fake_proc(self, stdout: str = "", stderr: str = "", rc: int = 0) -> Any:
@@ -771,6 +1139,184 @@ class ModalCanaryMultiRepoExecutionTests(unittest.TestCase):
         proc.returncode = rc
         proc.wait.return_value = rc
         return proc
+
+    def test_build_eval_script_isolates_only_test_patch_targets_without_checkout_f(self) -> None:
+        test_patch = "\n".join(
+            [
+                "diff --git a/sympy/combinatorics/tests/test_permutations.py b/sympy/combinatorics/tests/test_permutations.py",
+                "--- a/sympy/combinatorics/tests/test_permutations.py",
+                "+++ b/sympy/combinatorics/tests/test_permutations.py",
+                "@@ -345,1 +345,3 @@",
+                "diff --git a/sympy/combinatorics/tests/test_added.py b/sympy/combinatorics/tests/test_added.py",
+                "new file mode 100644",
+                "--- /dev/null",
+                "+++ b/sympy/combinatorics/tests/test_added.py",
+                "@@ -0,0 +1,2 @@",
+            ]
+        )
+        script = modal_canary.build_eval_script(
+            test_patch,
+            "/opt/miniconda3/envs/testbed/bin/python bin/test -C --verbose sympy/combinatorics/tests/test_permutations.py",
+        )
+        self.assertNotIn("git checkout -f", script)
+        self.assertIn("git clean -fd", script)
+
+        idx_model = script.index("/tmp/model.patch")
+        idx_checkout = script.index('git checkout HEAD -- "$p"')
+        idx_rm = script.index("rm -f -- sympy/combinatorics/tests/test_added.py")
+        idx_test = script.index("/tmp/test.patch")
+        idx_cmd = script.index("bin/test -C --verbose")
+
+        self.assertLess(idx_model, idx_checkout)
+        self.assertLess(idx_checkout, idx_rm)
+        self.assertLess(idx_rm, idx_test)
+        self.assertLess(idx_test, idx_cmd)
+        self.assertIn("sympy/combinatorics/tests/test_permutations.py", script)
+
+    def test_evaluate_patch_standalone_candidate_fallback_network_and_empty_patch(self) -> None:
+        instance = {
+            "instance_id": "sympy__sympy-12481",
+            "base_commit": "abcd1234",
+            "problem_statement": "Permutation cycles",
+            "test_patch": (
+                "diff --git a/sympy/combinatorics/tests/test_permutations.py "
+                "b/sympy/combinatorics/tests/test_permutations.py\n"
+                "--- a/sympy/combinatorics/tests/test_permutations.py\n"
+                "+++ b/sympy/combinatorics/tests/test_permutations.py\n"
+                "@@ -1 +1,2 @@\n"
+            ),
+            "FAIL_TO_PASS": ["test_non_disjoint"],
+            "PASS_TO_PASS": ["test_existing"],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "sympy__sympy-12481"
+            fake_modal = mock.MagicMock()
+
+            # 1. Empty model_patch skips Sandbox creation completely
+            with mock.patch.object(modal_canary, "_import_modal", return_value=fake_modal):
+                empty_res = modal_canary.evaluate_patch(
+                    instance,
+                    model_patch="   \n",
+                    app=mock.MagicMock(),
+                    run_dir=run_dir,
+                )
+            fake_modal.Sandbox.create.assert_not_called()
+            self.assertFalse(empty_res["eval_summary"]["evaluated"])
+            self.assertFalse(empty_res["resolved"])
+            self.assertTrue(empty_res["eval_block_network"])
+
+            # 2. Standalone (base_image=None) falls back to 2nd candidate image & honors eval_block_network=False
+            eval_sb = mock.MagicMock()
+            eval_sb.exec.side_effect = [
+                self._make_fake_proc("", "", 0),
+                self._make_fake_proc("", "", 0),
+                self._make_fake_proc(
+                    "sympy/combinatorics/tests/test_permutations.py[2]\n"
+                    "test_non_disjoint ok\n"
+                    "test_existing ok\n",
+                    "",
+                    0,
+                ),
+            ]
+            fake_modal.Image.from_registry.side_effect = [
+                RuntimeError("ghcr unavailable"),
+                mock.MagicMock(name="dockerhub_img"),
+            ]
+            fake_modal.Sandbox.create.return_value = eval_sb
+
+            with mock.patch.object(modal_canary, "_import_modal", return_value=fake_modal):
+                res = modal_canary.evaluate_patch(
+                    instance,
+                    model_patch="diff --git a/sympy/combinatorics/permutations.py b/sympy/combinatorics/permutations.py\n+fix\n",
+                    app=mock.MagicMock(),
+                    base_image=None,
+                    eval_block_network=False,
+                    run_dir=run_dir,
+                )
+
+            self.assertEqual(
+                res["image"],
+                "swebench/sweb.eval.x86_64.sympy_1776_sympy-12481:latest",
+            )
+            self.assertFalse(fake_modal.Sandbox.create.call_args.kwargs["block_network"])
+            self.assertFalse(res["eval_block_network"])
+            self.assertTrue(res["resolved"])
+            eval_sb.terminate.assert_called_once()
+
+    def test_canary_cli_eval_only_skips_enginedge_and_updates_artifacts(self) -> None:
+        instance = {
+            "instance_id": "psf__requests-2148",
+            "repo": "psf/requests",
+            "base_commit": "abcdef",
+            "problem_statement": "Socket error",
+            "test_patch": "",
+            "FAIL_TO_PASS": ["tests/test_requests.py::test_fix"],
+            "PASS_TO_PASS": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            patch_path = tmp_path / "custom.patch"
+            patch_path.write_text("diff --git a/requests/models.py b/requests/models.py\n+fix\n", encoding="utf-8")
+            runs_dir = tmp_path / "runs" / "psf__requests-2148"
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            (runs_dir / "canary_summary.json").write_text(
+                json.dumps(
+                    {
+                        "profile": "prof-a",
+                        "model": "hy4",
+                        "max_turns": 40,
+                        "solver_rc": 0,
+                        "solver_elapsed_sec": 55.0,
+                        "audit": {"phases_seen": ["locate"], "cloud_osint_hits": [], "cloud_osint_count": 0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            fake_modal = mock.MagicMock()
+            with (
+                mock.patch.object(modal_canary, "__file__", str(tmp_path / "modal_canary.py")),
+                mock.patch.object(
+                    modal_canary,
+                    "run_billing_summary",
+                    return_value="Metered Cost: $0.10\nCredits: -$0.10\nBilled Cost: $0.00",
+                ),
+                mock.patch.object(modal_canary, "load_swebench_instance", return_value=instance),
+                mock.patch.object(modal_canary, "_import_modal", return_value=fake_modal),
+                mock.patch.object(
+                    modal_canary,
+                    "evaluate_patch",
+                    return_value={
+                        "image": "img:latest",
+                        "eval_cmd": "pytest",
+                        "eval_elapsed_sec": 3.0,
+                        "eval_summary": {"evaluated": True, "resolved": True},
+                        "resolved": True,
+                        "eval_block_network": False,
+                    },
+                ) as eval_mock,
+            ):
+                rc = modal_canary.main(
+                    [
+                        "--instance-id",
+                        "psf__requests-2148",
+                        "--eval-only",
+                        "--patch-file",
+                        str(patch_path),
+                        "--allow-eval-network",
+                        "--enginedge-bin",
+                        str(tmp_path / "missing_bin"),
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(eval_mock.call_args.kwargs["eval_block_network"])
+            saved_summary = json.loads((runs_dir / "canary_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_summary["solver_rc"], 0)
+            self.assertFalse(saved_summary["eval_block_network"])
+            self.assertTrue(saved_summary["eval_summary"]["resolved"])
+            self.assertTrue((runs_dir / "predictions.jsonl").is_file())
 
     def test_execute_instance_normalizes_baseline_enforces_headroom_and_isolates_eval_network(self) -> None:
         solver_sb = mock.MagicMock()
@@ -873,16 +1419,18 @@ class ModalCanaryMultiRepoExecutionTests(unittest.TestCase):
             self.assertIn("/usr/local/bin/enginedge --mode eval", solver_exec_calls[3].args[2])
             self.assertEqual(solver_exec_calls[3].kwargs["timeout"], 600)
 
-            # Verify eval_sb uses block_network=True and preserves container baseline (no git checkout -f)
+            # Verify eval_sb uses block_network=True and isolates only test_patch targets (no git checkout -f)
             self.assertTrue(fake_modal.Sandbox.create.call_args.kwargs["block_network"])
             eval_script_arg = eval_sb.exec.call_args_list[2].args[2]
             self.assertNotIn("git checkout -f", eval_script_arg)
             self.assertIn("git clean -fd", eval_script_arg)
+            self.assertIn("tests/test_requests.py", eval_script_arg)
 
             solver_sb.terminate.assert_called_once()
             eval_sb.terminate.assert_called_once()
             self.assertEqual(res["repo"], "psf/requests")
             self.assertTrue(res["resolved"])
+            self.assertTrue(res["eval_block_network"])
             self.assertEqual(res["audit"]["phases_seen"], ["locate", "reproduce", "patch_and_verify"])
             self.assertEqual(res["audit"]["cloud_osint_count"], 0)
             self.assertTrue((run_dir / "model.patch").is_file())

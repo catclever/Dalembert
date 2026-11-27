@@ -3,7 +3,7 @@
 Dalembert x EnginEdge SWE-bench 1-Task Modal Canary Runner (Zero-Extra-Bill Guarded).
 
 Supports all 12 SWE-bench_Verified Python repositories via `eval_specs` and exposes
-a reusable `execute_instance` worker for `modal_batch.py`.
+reusable `execute_instance` and `evaluate_patch` workers for `modal_batch.py`.
 
 Usage (PVE only):
   /root/Projects/ruby_lab/Dalembert/benchmarks/swe_bench/.venv/bin/python \
@@ -344,32 +344,85 @@ def create_solver_sandbox(
     raise RuntimeError(f"All candidate images failed for {instance_id}: {last_error}")
 
 
-def execute_instance(
+# BUG FIX:
+#   Problem: When a solver's `model.patch` edited or created a test file also touched
+#     by `test_patch` (e.g. `sympy__sympy-12481` modifying `test_permutations.py:349`),
+#     applying `/tmp/test.patch` after `/tmp/model.patch` triggered a hunk conflict and
+#     aborted `eval_script` before running tests.
+#   Resolution: After applying `/tmp/model.patch`, extract `(reset_paths, new_paths)` via
+#     `eval_specs.extract_patch_target_paths(test_patch)` and restore ONLY `reset_paths`
+#     with `git checkout HEAD -- "$p"` (or `rm -f -- "$p"` if untracked) and remove
+#     `new_paths` before applying `/tmp/test.patch`.
+#   Caveats: NEVER emit `git checkout -f` globally, as that would wipe pre-baked offline
+#     container tweaks (`tox.ini`, `setup.py`) and solver production fixes.
+def build_eval_script(test_patch: str, eval_cmd: str) -> str:
+    """
+    Build the clean evaluation shell script executed inside `/testbed`.
+
+    Applies `/tmp/model.patch` first, isolates/resets only paths targeted by
+    `test_patch` without wiping container baselines or production code edits,
+    applies `/tmp/test.patch`, and executes `eval_cmd`.
+    """
+    reset_paths, new_paths = eval_specs.extract_patch_target_paths(test_patch)
+    lines = [
+        "set -e",
+        f'export PATH="{CONTAINER_ENV_PATH}"',
+        "git clean -fd",
+        (
+            "git apply --verbose /tmp/model.patch "
+            "|| git apply --3way /tmp/model.patch "
+            "|| patch --batch --fuzz=5 -p1 -i /tmp/model.patch"
+        ),
+    ]
+    if reset_paths:
+        quoted_reset = " ".join(shlex.quote(p) for p in reset_paths)
+        lines.append(
+            f"for p in {quoted_reset}; do "
+            'if git ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then '
+            'git checkout HEAD -- "$p"; '
+            'else rm -f -- "$p"; fi; done'
+        )
+    if new_paths:
+        quoted_new = " ".join(shlex.quote(p) for p in new_paths)
+        lines.append(f"rm -f -- {quoted_new}")
+    lines.extend(
+        [
+            (
+                "git apply --verbose /tmp/test.patch "
+                "|| git apply --3way /tmp/test.patch "
+                "|| patch --batch --fuzz=5 -p1 -i /tmp/test.patch"
+            ),
+            "set +e",
+            eval_cmd,
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def evaluate_patch(
     instance: dict[str, Any],
     *,
+    model_patch: str,
     app: Any,
-    enginedge_bin: str,
-    ws_url: str,
-    auth_token: str,
-    profile: str,
-    model: str,
-    max_turns: int,
-    agent_timeout: int,
-    sandbox_timeout: int,
+    base_image: Any = None,
+    image_tag: str = "",
+    eval_timeout: int = 280,
+    sandbox_timeout: int = 300,
+    eval_block_network: bool = True,
     run_dir: Path,
 ) -> dict[str, Any]:
     """
-    Execute a single SWE-bench_Verified instance across Solver + Clean Evaluation Modal
-    Sandboxes using repository-aware evaluation specifications from `eval_specs`.
+    Evaluate an existing `model_patch` in a clean Modal Sandbox without running a solver.
+
+    Uses `base_image` directly when supplied by `execute_instance`, or resolves
+    `candidate_images_for(instance_id)` via `modal.Image.from_registry` when called
+    standalone (`--eval-only` or batch `--re-eval`).
     """
-    modal = _import_modal()
     normalized = normalize_instance_row(instance)
     instance_id = str(normalized["instance_id"])
     repo = normalized["repo"]
     version = normalized.get("version")
-    problem_statement = str(normalized["problem_statement"])
     test_patch = str(normalized.get("test_patch") or "")
-    base_commit = str(normalized["base_commit"])
     fail_to_pass = list(normalized["FAIL_TO_PASS"])
     pass_to_pass = list(normalized["PASS_TO_PASS"])
 
@@ -388,6 +441,168 @@ def execute_instance(
         pass_to_pass=pass_to_pass,
         version=version,
     )
+
+    eval_summary: dict[str, Any] = {
+        "evaluated": False,
+        "exit_code": None,
+        "runner_exit_zero": False,
+        "test_directives": test_directives,
+        "fail_to_pass": None,
+        "pass_to_pass": None,
+        "resolved": False,
+    }
+    used_image_tag = image_tag or candidate_images_for(instance_id)[0]
+
+    if not model_patch.strip():
+        print(f"\n[Eval:{instance_id}] Skipping Clean Evaluation (empty model_patch)")
+        return {
+            "image": used_image_tag,
+            "eval_cmd": eval_cmd,
+            "eval_elapsed_sec": 0.0,
+            "eval_summary": eval_summary,
+            "resolved": False,
+            "eval_block_network": eval_block_network,
+        }
+
+    modal = _import_modal()
+    print(
+        f"\n[Eval:{instance_id}] Launching Clean Official Evaluation Sandbox "
+        f"(timeout={sandbox_timeout}s, cpu=2.0, memory=4096MB, block_network={eval_block_network})"
+    )
+    t_eval = time.time()
+
+    eval_sb = None
+    if base_image is not None:
+        eval_sb = modal.Sandbox.create(
+            app=app,
+            image=base_image,
+            workdir="/testbed",
+            timeout=sandbox_timeout,
+            cpu=2.0,
+            memory=4096,
+            block_network=eval_block_network,
+            env={"PATH": CONTAINER_ENV_PATH},
+        )
+    else:
+        candidates = candidate_images_for(instance_id)
+        if image_tag:
+            candidates = [image_tag] + [c for c in candidates if c != image_tag]
+        last_error = None
+        for cand_tag in candidates:
+            print(f"[Eval:{instance_id}] Attempting evaluation image: {cand_tag}")
+            try:
+                cand_image = modal.Image.from_registry(cand_tag)
+                eval_sb = modal.Sandbox.create(
+                    app=app,
+                    image=cand_image,
+                    workdir="/testbed",
+                    timeout=sandbox_timeout,
+                    cpu=2.0,
+                    memory=4096,
+                    block_network=eval_block_network,
+                    env={"PATH": CONTAINER_ENV_PATH},
+                )
+                used_image_tag = cand_tag
+                break
+            except Exception as exc:
+                last_error = exc
+                print(f"[Eval:{instance_id}] Failed with evaluation image {cand_tag}: {exc}")
+        if eval_sb is None:
+            raise RuntimeError(
+                f"All candidate evaluation images failed for {instance_id}: {last_error}"
+            )
+
+    try:
+        write_remote_b64_file(eval_sb, "/tmp/model.patch", model_patch)
+        write_remote_b64_file(eval_sb, "/tmp/test.patch", test_patch)
+
+        eval_script = build_eval_script(test_patch, eval_cmd)
+        eval_out_sink: list[str] = []
+        eval_err_sink: list[str] = []
+        try:
+            eval_proc = eval_sb.exec("sh", "-c", eval_script, timeout=eval_timeout)
+            eval_rc, eval_out, eval_err = stream_process_output(
+                eval_proc,
+                tag=f"eval:{instance_id}",
+                stdout_sink=eval_out_sink,
+                stderr_sink=eval_err_sink,
+            )
+            combined_eval = f"{eval_out}\n{eval_err}"
+            (run_dir / "eval_output.log").write_text(combined_eval, encoding="utf-8")
+
+            eval_summary = eval_specs.grade_eval_output(
+                repo=repo,
+                output=combined_eval,
+                fail_to_pass=fail_to_pass,
+                pass_to_pass=pass_to_pass,
+                exit_code=eval_rc,
+                test_directives=test_directives,
+            )
+            if repo == "django/django":
+                eval_summary["test_modules"] = list(test_directives)
+        except Exception as eval_exc:
+            print(
+                f"[Eval:{instance_id}] Evaluation exec interrupted/timed out: {eval_exc!r}",
+                file=sys.stderr,
+            )
+            partial_eval = (
+                f"{''.join(eval_out_sink)}\n{''.join(eval_err_sink)}\n"
+                f"[Eval Exception] {eval_exc!r}\n"
+            )
+            (run_dir / "eval_output.log").write_text(partial_eval, encoding="utf-8")
+            eval_summary = {
+                "evaluated": True,
+                "exit_code": 124,
+                "runner_exit_zero": False,
+                "test_directives": test_directives,
+                "fail_to_pass": None,
+                "pass_to_pass": None,
+                "resolved": False,
+                "eval_error": repr(eval_exc),
+            }
+            if repo == "django/django":
+                eval_summary["test_modules"] = list(test_directives)
+    finally:
+        print(f"[Sandbox:{instance_id}] Terminating Evaluation Sandbox...")
+        eval_sb.terminate()
+
+    eval_elapsed = time.time() - t_eval
+    return {
+        "image": used_image_tag,
+        "eval_cmd": eval_cmd,
+        "eval_elapsed_sec": round(eval_elapsed, 2),
+        "eval_summary": eval_summary,
+        "resolved": bool(eval_summary.get("resolved", False)),
+        "eval_block_network": eval_block_network,
+    }
+
+
+def execute_instance(
+    instance: dict[str, Any],
+    *,
+    app: Any,
+    enginedge_bin: str,
+    ws_url: str,
+    auth_token: str,
+    profile: str,
+    model: str,
+    max_turns: int,
+    agent_timeout: int,
+    sandbox_timeout: int,
+    run_dir: Path,
+    eval_block_network: bool = True,
+) -> dict[str, Any]:
+    """
+    Execute a single SWE-bench_Verified instance across Solver + Clean Evaluation Modal
+    Sandboxes using repository-aware evaluation specifications from `eval_specs`.
+    """
+    normalized = normalize_instance_row(instance)
+    instance_id = str(normalized["instance_id"])
+    repo = normalized["repo"]
+    problem_statement = str(normalized["problem_statement"])
+    base_commit = str(normalized["base_commit"])
+
+    run_dir.mkdir(parents=True, exist_ok=True)
 
     effective_sandbox_timeout = max(int(sandbox_timeout), int(agent_timeout) + 180)
     solve_exec_timeout = int(agent_timeout) + 60
@@ -502,102 +717,20 @@ def execute_instance(
     print(f"Cloud OSINT tool hits: {audit['cloud_osint_count']}")
     print(f"Patch bytes: {len(model_patch)}")
 
-    eval_summary: dict[str, Any] = {
-        "evaluated": False,
-        "exit_code": None,
-        "runner_exit_zero": False,
-        "test_directives": test_directives,
-        "fail_to_pass": None,
-        "pass_to_pass": None,
-        "resolved": False,
-    }
-    eval_elapsed = 0.0
-
-    if model_patch.strip():
-        print(
-            f"\n[Eval:{instance_id}] Launching Clean Official Evaluation Sandbox "
-            "(timeout=300s, cpu=2.0, memory=4096MB, block_network=True)"
-        )
-        t_eval = time.time()
-        eval_sb = modal.Sandbox.create(
-            app=app,
-            image=base_image,
-            workdir="/testbed",
-            timeout=300,
-            cpu=2.0,
-            memory=4096,
-            block_network=True,
-            env={"PATH": CONTAINER_ENV_PATH},
-        )
-        try:
-            write_remote_b64_file(eval_sb, "/tmp/model.patch", model_patch)
-            write_remote_b64_file(eval_sb, "/tmp/test.patch", test_patch)
-
-            eval_script = (
-                "set -e\n"
-                f'export PATH="{CONTAINER_ENV_PATH}"\n'
-                "git clean -fd\n"
-                "git apply --verbose /tmp/model.patch || git apply --3way /tmp/model.patch || patch --batch --fuzz=5 -p1 -i /tmp/model.patch\n"
-                "git apply --verbose /tmp/test.patch || git apply --3way /tmp/test.patch || patch --batch --fuzz=5 -p1 -i /tmp/test.patch\n"
-                "set +e\n"
-                f"{eval_cmd}\n"
-            )
-            eval_out_sink: list[str] = []
-            eval_err_sink: list[str] = []
-            try:
-                eval_proc = eval_sb.exec("sh", "-c", eval_script, timeout=280)
-                eval_rc, eval_out, eval_err = stream_process_output(
-                    eval_proc,
-                    tag=f"eval:{instance_id}",
-                    stdout_sink=eval_out_sink,
-                    stderr_sink=eval_err_sink,
-                )
-                combined_eval = f"{eval_out}\n{eval_err}"
-                (run_dir / "eval_output.log").write_text(combined_eval, encoding="utf-8")
-
-                eval_summary = eval_specs.grade_eval_output(
-                    repo=repo,
-                    output=combined_eval,
-                    fail_to_pass=fail_to_pass,
-                    pass_to_pass=pass_to_pass,
-                    exit_code=eval_rc,
-                    test_directives=test_directives,
-                )
-                if repo == "django/django":
-                    eval_summary["test_modules"] = list(test_directives)
-            except Exception as eval_exc:
-                print(
-                    f"[Eval:{instance_id}] Evaluation exec interrupted/timed out: {eval_exc!r}",
-                    file=sys.stderr,
-                )
-                partial_eval = (
-                    f"{''.join(eval_out_sink)}\n{''.join(eval_err_sink)}\n"
-                    f"[Eval Exception] {eval_exc!r}\n"
-                )
-                (run_dir / "eval_output.log").write_text(partial_eval, encoding="utf-8")
-                eval_summary = {
-                    "evaluated": True,
-                    "exit_code": 124,
-                    "runner_exit_zero": False,
-                    "test_directives": test_directives,
-                    "fail_to_pass": None,
-                    "pass_to_pass": None,
-                    "resolved": False,
-                    "eval_error": repr(eval_exc),
-                }
-                if repo == "django/django":
-                    eval_summary["test_modules"] = list(test_directives)
-        finally:
-            print(f"[Sandbox:{instance_id}] Terminating Evaluation Sandbox...")
-            eval_sb.terminate()
-        eval_elapsed = time.time() - t_eval
-    else:
-        print(f"\n[Eval:{instance_id}] Skipping Clean Evaluation (empty model_patch)")
+    eval_result = evaluate_patch(
+        normalized,
+        model_patch=model_patch,
+        app=app,
+        base_image=base_image,
+        image_tag=used_image_tag,
+        eval_block_network=eval_block_network,
+        run_dir=run_dir,
+    )
 
     return {
         "instance_id": instance_id,
         "repo": repo,
-        "image": used_image_tag,
+        "image": eval_result["image"] or used_image_tag,
         "profile": profile,
         "model": model,
         "model_name_or_path": f"dalembert-swe_bench-{model}",
@@ -605,12 +738,13 @@ def execute_instance(
         "max_turns": max_turns,
         "solver_rc": solver_rc,
         "solver_elapsed_sec": round(solve_elapsed, 2),
-        "eval_elapsed_sec": round(eval_elapsed, 2),
+        "eval_elapsed_sec": eval_result["eval_elapsed_sec"],
         "audit": audit,
         "patch_bytes": len(model_patch),
-        "eval_cmd": eval_cmd,
-        "eval_summary": eval_summary,
-        "resolved": bool(eval_summary.get("resolved", False)),
+        "eval_cmd": eval_result["eval_cmd"],
+        "eval_summary": eval_result["eval_summary"],
+        "resolved": bool(eval_result["resolved"]),
+        "eval_block_network": eval_result["eval_block_network"],
         "error": None,
     }
 
@@ -630,7 +764,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--enginedge-bin", default=DEFAULT_ENGINEDGE_BIN)
     parser.add_argument("--modal-bin", default=DEFAULT_MODAL_BIN)
     parser.add_argument("--parquet-path", default=DEFAULT_PARQUET_PATH)
+    parser.add_argument(
+        "--eval-only",
+        action="store_true",
+        default=False,
+        help="Re-evaluate an existing patch without launching a Solver Sandbox",
+    )
+    parser.add_argument(
+        "--patch-file",
+        default=None,
+        help="Path to patch file for --eval-only (default: runs/<instance_id>/model.patch)",
+    )
+    parser.add_argument(
+        "--allow-eval-network",
+        action="store_true",
+        default=False,
+        help="Allow outbound network access inside evaluation sandbox (default: offline block_network=True)",
+    )
     return parser
+
+
+def _load_existing_canary_summary(summary_path: Path) -> dict[str, Any]:
+    if not summary_path.is_file():
+        return {}
+    try:
+        payload = json.loads(summary_path.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -641,12 +802,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.limit != 1:
         print(f"ERROR: Canary guard requires --limit 1 (got {args.limit})", file=sys.stderr)
         return 1
-    if not Path(args.enginedge_bin).is_file():
+    if not args.eval_only and not Path(args.enginedge_bin).is_file():
         print(f"ERROR: EnginEdge binary not found at {args.enginedge_bin}", file=sys.stderr)
         return 1
 
+    eval_block_network = not args.allow_eval_network
     run_dir = Path(__file__).resolve().parent / "runs" / args.instance_id
     run_dir.mkdir(parents=True, exist_ok=True)
+
+    model_patch = ""
+    if args.eval_only:
+        patch_path = Path(args.patch_file) if args.patch_file else (run_dir / "model.patch")
+        if not patch_path.is_file():
+            print(f"ERROR: Patch file not found for --eval-only: {patch_path}", file=sys.stderr)
+            return 1
+        model_patch = patch_path.read_text(encoding="utf-8")
 
     print("=== [1/6] Pre-Run Modal Billing Summary ===")
     pre_billing = run_billing_summary(args.modal_bin)
@@ -665,24 +835,65 @@ def main(argv: list[str] | None = None) -> int:
     auth_token = os.environ.get("HUB_AUTH_TOKEN", "")
     app = modal.App.lookup("dalembert-swe-bench-canary", create_if_missing=True)
 
-    print("\n=== [3/6 - 5/6] Executing Solver & Clean Evaluation Sandboxes ===")
-    try:
-        result = execute_instance(
+    if args.eval_only:
+        print("\n=== [3/6 - 5/6] Executing Clean Evaluation Sandbox (--eval-only) ===")
+        existing = _load_existing_canary_summary(run_dir / "canary_summary.json")
+        stdout_path = run_dir / "enginedge_stdout.log"
+        stderr_path = run_dir / "enginedge_stderr.log"
+        existing_audit = existing.get("audit")
+        if not (isinstance(existing_audit, dict) and "phases_seen" in existing_audit):
+            stdout_text = stdout_path.read_text(encoding="utf-8") if stdout_path.is_file() else ""
+            stderr_text = stderr_path.read_text(encoding="utf-8") if stderr_path.is_file() else ""
+            existing_audit = audit_logs(stdout_text, stderr_text)
+
+        eval_res = evaluate_patch(
             instance,
+            model_patch=model_patch,
             app=app,
-            enginedge_bin=args.enginedge_bin,
-            ws_url=args.ws_url,
-            auth_token=auth_token,
-            profile=args.profile,
-            model=args.model,
-            max_turns=args.max_turns,
-            agent_timeout=args.agent_timeout,
-            sandbox_timeout=args.sandbox_timeout,
+            eval_block_network=eval_block_network,
             run_dir=run_dir,
         )
-    except BinaryCompatibilityError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+        eff_model = existing.get("model") or args.model
+        result = {
+            "instance_id": instance["instance_id"],
+            "repo": repo,
+            "image": eval_res["image"] or existing.get("image") or "",
+            "profile": existing.get("profile") or args.profile,
+            "model": eff_model,
+            "model_name_or_path": f"dalembert-swe_bench-{eff_model}",
+            "model_patch": model_patch,
+            "max_turns": existing.get("max_turns", args.max_turns),
+            "solver_rc": existing.get("solver_rc"),
+            "solver_elapsed_sec": existing.get("solver_elapsed_sec", 0.0),
+            "eval_elapsed_sec": eval_res["eval_elapsed_sec"],
+            "audit": existing_audit,
+            "patch_bytes": len(model_patch),
+            "eval_cmd": eval_res["eval_cmd"],
+            "eval_summary": eval_res["eval_summary"],
+            "resolved": bool(eval_res["resolved"]),
+            "eval_block_network": eval_res["eval_block_network"],
+            "error": None,
+        }
+    else:
+        print("\n=== [3/6 - 5/6] Executing Solver & Clean Evaluation Sandboxes ===")
+        try:
+            result = execute_instance(
+                instance,
+                app=app,
+                enginedge_bin=args.enginedge_bin,
+                ws_url=args.ws_url,
+                auth_token=auth_token,
+                profile=args.profile,
+                model=args.model,
+                max_turns=args.max_turns,
+                agent_timeout=args.agent_timeout,
+                sandbox_timeout=args.sandbox_timeout,
+                run_dir=run_dir,
+                eval_block_network=eval_block_network,
+            )
+        except BinaryCompatibilityError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
 
     prediction_record = {
         "instance_id": result["instance_id"],
@@ -710,6 +921,7 @@ def main(argv: list[str] | None = None) -> int:
         "solver_elapsed_sec": result["solver_elapsed_sec"],
         "audit": result["audit"],
         "patch_bytes": result["patch_bytes"],
+        "eval_block_network": result["eval_block_network"],
         "eval_summary": result["eval_summary"],
         "pre_billing": pre_billing,
         "post_billing": post_billing,

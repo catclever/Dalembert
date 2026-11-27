@@ -7,7 +7,7 @@ Features:
   - Loads `.parquet` (lazy `pyarrow`) as well as offline `.json` / `.jsonl` fixtures.
   - Deterministic `--stratified` + `--seed` round-robin sampling across repositories.
   - Hard-clamped `--concurrency` (default 2, clamped 1..3) with staggered dispatch,
-    checkpoint `--resume` / `--retry-errors`.
+    checkpoint `--resume` / `--retry-errors`, and zero-LLM `--re-eval`.
   - Modal Billing Circuit Breaker (`--max-budget-usd`, zero-billed-cost enforcement).
   - Incremental `predictions.jsonl`, `batch_summary.json`, and `REPORT.md` generation.
 """
@@ -42,6 +42,7 @@ try:
         PARQUET_URL,
         audit_logs,
         candidate_images_for,
+        evaluate_patch,
         execute_instance,
         normalize_instance_row,
         run_billing_summary,
@@ -56,6 +57,7 @@ except ImportError:
         PARQUET_URL,
         audit_logs,
         candidate_images_for,
+        evaluate_patch,
         execute_instance,
         normalize_instance_row,
         run_billing_summary,
@@ -332,6 +334,16 @@ def select_instances(
     return selected
 
 
+def _load_cached_summary(summary_path: Path) -> dict[str, Any] | None:
+    if not summary_path.is_file():
+        return None
+    try:
+        cached = json.loads(summary_path.read_text(encoding="utf-8"))
+        return cached if isinstance(cached, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def should_skip_instance(
     summary_path: Path,
     *,
@@ -343,13 +355,10 @@ def should_skip_instance(
 
     Returns `(skip, cached_summary)`.
     """
-    if not resume or not summary_path.is_file():
+    if not resume:
         return False, None
-    try:
-        cached = json.loads(summary_path.read_text(encoding="utf-8"))
-        if not isinstance(cached, dict):
-            return False, None
-    except (OSError, json.JSONDecodeError):
+    cached = _load_cached_summary(summary_path)
+    if cached is None:
         return False, None
 
     is_resolved = bool(cached.get("resolved") or (cached.get("eval_summary") or {}).get("resolved"))
@@ -689,6 +698,56 @@ def _write_batch_artifacts(
     return batch_summary
 
 
+def _partition_re_eval_instances(
+    selected_instances: list[dict[str, Any]],
+    *,
+    instances_root: Path,
+    re_eval_target_ids: set[str],
+) -> tuple[dict[str, dict[str, Any]], set[str], list[dict[str, Any]]]:
+    """
+    Partition `selected_instances` for zero-LLM `--re-eval` mode.
+
+    When `re_eval_target_ids` is specified, only matching IDs are queued for active
+    re-evaluation while remaining instances with cached `summary.json` are preserved
+    as `resumed` siblings so batch artifacts retain the full batch inventory.
+    """
+    completed_by_id: dict[str, dict[str, Any]] = {}
+    resumed_ids: set[str] = set()
+    pending_instances: list[dict[str, Any]] = []
+
+    for inst in selected_instances:
+        iid = str(inst["instance_id"])
+        inst_dir = instances_root / iid
+        summary_path = inst_dir / "summary.json"
+        patch_path = inst_dir / "model.patch"
+        cached = _load_cached_summary(summary_path)
+        has_artifacts = cached is not None or patch_path.is_file()
+
+        if re_eval_target_ids:
+            if iid in re_eval_target_ids:
+                if has_artifacts:
+                    pending_instances.append(inst)
+                else:
+                    print(
+                        f"[Re-Eval] Skipping target {iid}: neither summary.json nor model.patch found in {inst_dir}",
+                        file=sys.stderr,
+                    )
+            elif cached is not None:
+                completed_by_id[iid] = cached
+                resumed_ids.add(iid)
+                print(f"[Re-Eval] Preserving cached sibling instance: {iid}")
+        else:
+            if has_artifacts:
+                pending_instances.append(inst)
+            else:
+                print(
+                    f"[Re-Eval] Skipping {iid}: neither summary.json nor model.patch found in {inst_dir}",
+                    file=sys.stderr,
+                )
+
+    return completed_by_id, resumed_ids, pending_instances
+
+
 def run_batch(
     selected_instances: list[dict[str, Any]],
     *,
@@ -709,23 +768,34 @@ def run_batch(
     modal_bin: str = DEFAULT_MODAL_BIN,
     app: Any = None,
     executor: Callable[..., dict[str, Any]] | None = None,
+    eval_executor: Callable[..., dict[str, Any]] | None = None,
+    re_eval: bool = False,
+    re_eval_instances: str | list[str] | None = None,
+    allow_eval_network: bool = False,
+    allow_network_repos: str | list[str] | None = None,
     billing_fetcher: Callable[[], str] | None = None,
     dispatch_stagger_sec: float | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """
     Run a batch of SWE-bench instances with checkpoint resume, bounded concurrency,
-    staggered dispatch, Modal billing circuit breaker, and incremental artifact generation.
+    staggered dispatch, Modal billing circuit breaker, zero-LLM `--re-eval`, and
+    incremental artifact generation.
     """
     effective_concurrency = clamp_concurrency(concurrency)
     inst_executor = executor or execute_instance
+    inst_eval_executor = eval_executor or evaluate_patch
     bill_fn = billing_fetcher or (lambda: run_billing_summary(modal_bin))
     breaker = BillingCircuitBreaker(max_budget_usd=max_budget_usd, billing_fetcher=bill_fn)
 
+    allow_network_repo_set = {
+        eval_specs.infer_repo_from_instance_id(r)
+        for r in parse_repo_spec(allow_network_repos)
+    }
+
     if dispatch_stagger_sec is None:
-        effective_stagger_sec = (
-            0.0 if executor is not None else DEFAULT_DISPATCH_STAGGER_SEC
-        )
+        is_mocked = (eval_executor is not None) if re_eval else (executor is not None)
+        effective_stagger_sec = 0.0 if is_mocked else DEFAULT_DISPATCH_STAGGER_SEC
     else:
         effective_stagger_sec = max(0.0, float(dispatch_stagger_sec))
 
@@ -734,22 +804,29 @@ def run_batch(
     instances_root = batch_dir / "instances"
     instances_root.mkdir(parents=True, exist_ok=True)
 
-    completed_by_id: dict[str, dict[str, Any]] = {}
-    resumed_ids: set[str] = set()
-    pending_instances: list[dict[str, Any]] = []
-
-    for inst in selected_instances:
-        iid = str(inst["instance_id"])
-        summary_path = instances_root / iid / "summary.json"
-        skip, cached = should_skip_instance(
-            summary_path, resume=resume, retry_errors=retry_errors
+    if re_eval:
+        re_eval_target_ids = set(parse_instance_spec(re_eval_instances))
+        completed_by_id, resumed_ids, pending_instances = _partition_re_eval_instances(
+            selected_instances,
+            instances_root=instances_root,
+            re_eval_target_ids=re_eval_target_ids,
         )
-        if skip and cached is not None:
-            completed_by_id[iid] = cached
-            resumed_ids.add(iid)
-            print(f"[Resume] Skipping cached instance: {iid}")
-        else:
-            pending_instances.append(inst)
+    else:
+        completed_by_id = {}
+        resumed_ids = set()
+        pending_instances = []
+        for inst in selected_instances:
+            iid = str(inst["instance_id"])
+            summary_path = instances_root / iid / "summary.json"
+            skip, cached = should_skip_instance(
+                summary_path, resume=resume, retry_errors=retry_errors
+            )
+            if skip and cached is not None:
+                completed_by_id[iid] = cached
+                resumed_ids.add(iid)
+                print(f"[Resume] Skipping cached instance: {iid}")
+            else:
+                pending_instances.append(inst)
 
     print("=== [Batch] Pre-Batch Modal Billing Check ===")
     breaker.check("pre-batch")
@@ -768,9 +845,14 @@ def run_batch(
             billing_state=breaker.to_dict(),
         )
 
-    if pending_instances and app is None and executor is None and inst_executor is execute_instance:
-        modal = _import_modal()
-        app = modal.App.lookup("dalembert-swe-bench-batch", create_if_missing=True)
+    if pending_instances and app is None:
+        if re_eval:
+            if eval_executor is None and inst_eval_executor is evaluate_patch:
+                modal = _import_modal()
+                app = modal.App.lookup("dalembert-swe-bench-batch", create_if_missing=True)
+        elif executor is None and inst_executor is execute_instance:
+            modal = _import_modal()
+            app = modal.App.lookup("dalembert-swe-bench-batch", create_if_missing=True)
 
     checkpoint_lock = threading.Lock()
     dispatch_gate_lock = threading.Lock()
@@ -791,49 +873,48 @@ def run_batch(
         billing_state=breaker.to_dict(),
     )
 
-    def _execute_and_checkpoint(inst: dict[str, Any]) -> None:
-        iid = str(inst["instance_id"])
-        repo = eval_specs.infer_repo(inst)
-        inst_dir = instances_root / iid
-        inst_dir.mkdir(parents=True, exist_ok=True)
+    def _run_re_eval_instance(inst: dict[str, Any], inst_dir: Path, iid: str, repo: str, inst_eval_block_network: bool) -> dict[str, Any]:
         t_inst = time.time()
+        existing = _load_cached_summary(inst_dir / "summary.json") or {}
+        patch_path = inst_dir / "model.patch"
+        if patch_path.is_file():
+            model_patch = patch_path.read_text(encoding="utf-8")
+        else:
+            model_patch = str(existing.get("model_patch") or "")
+
+        existing_audit = existing.get("audit")
+        if isinstance(existing_audit, dict) and "phases_seen" in existing_audit:
+            preserved_audit = existing_audit
+        else:
+            stdout_path = inst_dir / "enginedge_stdout.log"
+            stderr_path = inst_dir / "enginedge_stderr.log"
+            stdout_text = stdout_path.read_text(encoding="utf-8") if stdout_path.is_file() else ""
+            stderr_text = stderr_path.read_text(encoding="utf-8") if stderr_path.is_file() else ""
+            preserved_audit = audit_logs(stdout_text, stderr_text)
+
+        preserved_error = existing.get("error")
         try:
-            result = inst_executor(
+            eval_result = inst_eval_executor(
                 inst,
+                model_patch=model_patch,
                 app=app,
-                enginedge_bin=enginedge_bin,
-                ws_url=ws_url,
-                auth_token=auth_token,
-                profile=profile,
-                model=model,
-                max_turns=max_turns,
-                agent_timeout=agent_timeout,
-                sandbox_timeout=sandbox_timeout,
+                eval_block_network=inst_eval_block_network,
                 run_dir=inst_dir,
             )
+            error_val = preserved_error
         except Exception as exc:
-            elapsed_inst = round(time.time() - t_inst, 2)
-            print(f"[Error:{iid}] Instance execution failed: {exc}", file=sys.stderr)
-            result = {
-                "instance_id": iid,
-                "repo": repo,
-                "image": "",
-                "profile": profile,
-                "model": model,
-                "model_name_or_path": f"dalembert-swe_bench-{model}",
-                "model_patch": "",
-                "max_turns": max_turns,
-                "solver_rc": -1,
-                "solver_elapsed_sec": elapsed_inst,
-                "eval_elapsed_sec": 0.0,
-                "audit": audit_logs("", ""),
-                "patch_bytes": 0,
-                "eval_cmd": eval_specs.build_eval_command(
+            print(f"[Error:{iid}] Re-evaluation failed: {exc}", file=sys.stderr)
+            eval_result = {
+                "image": existing.get("image") or "",
+                "eval_cmd": existing.get("eval_cmd")
+                or eval_specs.build_eval_command(
                     repo,
                     str(inst.get("test_patch") or ""),
                     fail_to_pass=inst.get("FAIL_TO_PASS"),
                     pass_to_pass=inst.get("PASS_TO_PASS"),
+                    version=inst.get("version"),
                 ),
+                "eval_elapsed_sec": round(time.time() - t_inst, 2),
                 "eval_summary": {
                     "evaluated": False,
                     "exit_code": None,
@@ -842,24 +923,120 @@ def run_batch(
                     "fail_to_pass": None,
                     "pass_to_pass": None,
                     "resolved": False,
+                    "eval_error": str(exc),
                 },
                 "resolved": False,
-                "error": str(exc),
+                "eval_block_network": inst_eval_block_network,
             }
+            error_val = str(exc)
 
-        patch_text = str(result.get("model_patch") or "")
-        patch_path = inst_dir / "model.patch"
-        if not patch_path.is_file():
-            patch_path.write_text(patch_text, encoding="utf-8")
-        for log_name in ("enginedge_stdout.log", "enginedge_stderr.log"):
-            log_file = inst_dir / log_name
-            if not log_file.is_file():
-                log_file.write_text("", encoding="utf-8")
+        merged = dict(existing)
+        merged["instance_id"] = iid
+        merged["repo"] = existing.get("repo") or repo
+        merged.setdefault("profile", profile)
+        merged.setdefault("model", model)
+        merged.setdefault("model_name_or_path", f"dalembert-swe_bench-{merged['model']}")
+        merged.setdefault("max_turns", max_turns)
+        merged.setdefault("solver_rc", 0 if model_patch else -1)
+        merged.setdefault("solver_elapsed_sec", 0.0)
+        merged["audit"] = preserved_audit
+        merged["error"] = error_val
 
-        summary_to_save = dict(result)
-        summary_to_save.setdefault("instance_id", iid)
-        summary_to_save.setdefault("repo", repo)
-        summary_to_save.setdefault("patch_bytes", len(patch_text))
+        if eval_result.get("image"):
+            merged["image"] = eval_result["image"]
+        elif "image" not in merged:
+            merged["image"] = ""
+        merged["eval_cmd"] = eval_result.get("eval_cmd", existing.get("eval_cmd", ""))
+        merged["eval_elapsed_sec"] = eval_result.get("eval_elapsed_sec", 0.0)
+        merged["eval_summary"] = eval_result.get("eval_summary")
+        merged["resolved"] = bool(eval_result.get("resolved", False))
+        merged["eval_block_network"] = eval_result.get(
+            "eval_block_network", inst_eval_block_network
+        )
+        merged["model_patch"] = model_patch
+        merged["patch_bytes"] = len(model_patch)
+        return merged
+
+    def _execute_and_checkpoint(inst: dict[str, Any]) -> None:
+        iid = str(inst["instance_id"])
+        repo = eval_specs.infer_repo(inst)
+        inst_dir = instances_root / iid
+        inst_dir.mkdir(parents=True, exist_ok=True)
+        inst_eval_block_network = not (
+            allow_eval_network or repo in allow_network_repo_set
+        )
+        t_inst = time.time()
+
+        if re_eval:
+            summary_to_save = _run_re_eval_instance(
+                inst, inst_dir, iid, repo, inst_eval_block_network
+            )
+        else:
+            try:
+                exec_kwargs: dict[str, Any] = {
+                    "app": app,
+                    "enginedge_bin": enginedge_bin,
+                    "ws_url": ws_url,
+                    "auth_token": auth_token,
+                    "profile": profile,
+                    "model": model,
+                    "max_turns": max_turns,
+                    "agent_timeout": agent_timeout,
+                    "sandbox_timeout": sandbox_timeout,
+                    "run_dir": inst_dir,
+                }
+                if inst_executor is execute_instance or not inst_eval_block_network:
+                    exec_kwargs["eval_block_network"] = inst_eval_block_network
+                result = inst_executor(inst, **exec_kwargs)
+            except Exception as exc:
+                elapsed_inst = round(time.time() - t_inst, 2)
+                print(f"[Error:{iid}] Instance execution failed: {exc}", file=sys.stderr)
+                result = {
+                    "instance_id": iid,
+                    "repo": repo,
+                    "image": "",
+                    "profile": profile,
+                    "model": model,
+                    "model_name_or_path": f"dalembert-swe_bench-{model}",
+                    "model_patch": "",
+                    "max_turns": max_turns,
+                    "solver_rc": -1,
+                    "solver_elapsed_sec": elapsed_inst,
+                    "eval_elapsed_sec": 0.0,
+                    "audit": audit_logs("", ""),
+                    "patch_bytes": 0,
+                    "eval_cmd": eval_specs.build_eval_command(
+                        repo,
+                        str(inst.get("test_patch") or ""),
+                        fail_to_pass=inst.get("FAIL_TO_PASS"),
+                        pass_to_pass=inst.get("PASS_TO_PASS"),
+                    ),
+                    "eval_summary": {
+                        "evaluated": False,
+                        "exit_code": None,
+                        "runner_exit_zero": False,
+                        "test_directives": [],
+                        "fail_to_pass": None,
+                        "pass_to_pass": None,
+                        "resolved": False,
+                    },
+                    "resolved": False,
+                    "error": str(exc),
+                }
+
+            patch_text = str(result.get("model_patch") or "")
+            patch_path = inst_dir / "model.patch"
+            if not patch_path.is_file():
+                patch_path.write_text(patch_text, encoding="utf-8")
+            for log_name in ("enginedge_stdout.log", "enginedge_stderr.log"):
+                log_file = inst_dir / log_name
+                if not log_file.is_file():
+                    log_file.write_text("", encoding="utf-8")
+
+            summary_to_save = dict(result)
+            summary_to_save.setdefault("instance_id", iid)
+            summary_to_save.setdefault("repo", repo)
+            summary_to_save.setdefault("patch_bytes", len(patch_text))
 
         with checkpoint_lock:
             (inst_dir / "summary.json").write_text(
@@ -1006,6 +1183,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="When --resume is active, re-run instances with error or unresolved solver_rc != 0",
     )
     parser.add_argument(
+        "--re-eval",
+        action="store_true",
+        default=False,
+        help="Zero-LLM re-evaluation mode over saved patches in batch_dir without Solver Sandboxes",
+    )
+    parser.add_argument(
+        "--re-eval-instances",
+        default=None,
+        help="Optional comma-separated or @file subset of instance IDs to re-evaluate while preserving siblings",
+    )
+    parser.add_argument(
+        "--allow-eval-network",
+        action="store_true",
+        default=False,
+        help="Allow outbound network access in evaluation sandboxes for all instances (default: offline)",
+    )
+    parser.add_argument(
+        "--allow-network-repos",
+        default=None,
+        help="Comma-separated repositories allowed outbound network access during evaluation",
+    )
+    parser.add_argument(
         "--max-budget-usd",
         type=float,
         default=5.0,
@@ -1066,7 +1265,7 @@ def main(argv: list[str] | None = None) -> int:
         print(preview)
         return 0
 
-    if not Path(args.enginedge_bin).is_file():
+    if not args.re_eval and not Path(args.enginedge_bin).is_file():
         print(f"ERROR: EnginEdge binary not found at {args.enginedge_bin}", file=sys.stderr)
         return 1
 
@@ -1088,6 +1287,10 @@ def main(argv: list[str] | None = None) -> int:
         auth_token=auth_token,
         enginedge_bin=args.enginedge_bin,
         modal_bin=args.modal_bin,
+        re_eval=args.re_eval,
+        re_eval_instances=args.re_eval_instances,
+        allow_eval_network=args.allow_eval_network,
+        allow_network_repos=args.allow_network_repos,
     )
 
     print("\n=== BATCH SUMMARY ===")

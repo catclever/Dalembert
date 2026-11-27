@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Iterator
 
 SUPPORTED_REPOS: tuple[str, ...] = (
     "django/django",
@@ -101,13 +101,12 @@ def infer_repo(instance_or_id: dict[str, Any] | str) -> str:
     return infer_repo_from_instance_id(str(instance_or_id.get("instance_id") or ""))
 
 
-def _extract_modified_py_files(test_patch: str) -> list[str]:
-    """Extract non-deleted `.py` target paths from unified git diff headers."""
-    if not test_patch:
-        return []
+def _iter_diff_entries(patch_text: str) -> Iterator[tuple[str, str, bool, bool]]:
+    """Yield normalized `(a_path, b_path, is_new, is_deleted)` entries from a unified git diff."""
+    if not patch_text:
+        return
 
-    paths: list[str] = []
-    lines = test_patch.splitlines()
+    lines = patch_text.splitlines()
     idx = 0
     total = len(lines)
 
@@ -117,30 +116,72 @@ def _extract_modified_py_files(test_patch: str) -> list[str]:
             idx += 1
             continue
 
-        b_path = m.group(2)
-        is_deleted = b_path in ("dev/null", "/dev/null")
+        a_path = re.sub(r"^(?:\./|/)+", "", m.group(1))
+        b_path = re.sub(r"^(?:\./|/)+", "", m.group(2))
+        is_new = a_path == "dev/null"
+        is_deleted = b_path == "dev/null"
         idx += 1
 
         while idx < total and not lines[idx].startswith("diff --git "):
             hline = lines[idx]
-            if hline.startswith("@@"):
+            if hline.startswith("@@") or hline.startswith("GIT binary patch"):
                 break
-            if hline.startswith("deleted file mode") or hline.startswith("+++ /dev/null"):
+            if hline.startswith("new file mode") or hline.startswith("--- /dev/null"):
+                is_new = True
+            elif hline.startswith("deleted file mode") or hline.startswith("+++ /dev/null"):
                 is_deleted = True
             idx += 1
 
-        if is_deleted:
-            continue
+        yield a_path, b_path, is_new, is_deleted
 
-        clean_path = re.sub(r"^(?:\./|/)+", "", b_path)
-        suffix = PurePosixPath(clean_path).suffix.lower()
+
+def _extract_modified_py_files(test_patch: str) -> list[str]:
+    """Extract non-deleted `.py` target paths from unified git diff headers."""
+    paths: list[str] = []
+    for _a_path, b_path, _is_new, is_deleted in _iter_diff_entries(test_patch):
+        if is_deleted or not b_path or b_path == "dev/null":
+            continue
+        suffix = PurePosixPath(b_path).suffix.lower()
         if suffix in NON_TEST_ASSET_EXTENSIONS or suffix != ".py":
             continue
-
-        if clean_path not in paths:
-            paths.append(clean_path)
-
+        if b_path not in paths:
+            paths.append(b_path)
     return paths
+
+
+# BUG FIX:
+#   Problem: When a solver's `model.patch` edited or created test files also modified
+#     by `test_patch` (e.g., `sympy__sympy-12481` editing `test_permutations.py`),
+#     applying `test_patch` directly failed with a hunk conflict and aborted eval.
+#   Resolution: Extract all pre-existing (`reset_paths`) and newly created / rename-target
+#     (`new_paths`) paths touched by `test_patch` across both `.py` and asset files so
+#     the eval runner can isolate/reset ONLY those targets before applying `test_patch`.
+#   Caveats: Standard `diff --git a/... b/...` headers with non-whitespace paths are
+#     parsed via `_iter_diff_entries`. Preserve `reset_paths` via `git checkout HEAD`
+#     (never `git checkout -f`) to keep pre-baked container offline baseline tweaks intact.
+def extract_patch_target_paths(patch_text: str) -> tuple[list[str], list[str]]:
+    """
+    Extract deduplicated `(reset_paths, new_paths)` touched by a unified git diff.
+
+    - `reset_paths`: pre-existing files modified, deleted, or renamed away from.
+    - `new_paths`: newly created files or rename destinations that must not pre-exist.
+    """
+    reset_paths: list[str] = []
+    new_paths: list[str] = []
+
+    def _append_unique(bucket: list[str], path: str) -> None:
+        if path and path != "dev/null" and path not in bucket:
+            bucket.append(path)
+
+    for a_path, b_path, is_new, is_deleted in _iter_diff_entries(patch_text):
+        if is_new:
+            _append_unique(new_paths, b_path)
+        else:
+            _append_unique(reset_paths, a_path)
+            if not is_deleted and b_path and b_path != "dev/null" and b_path != a_path:
+                _append_unique(new_paths, b_path)
+
+    return reset_paths, new_paths
 
 
 def _extract_django_module_from_test_id(entry: str) -> str | None:
@@ -424,6 +465,33 @@ def _parse_pytest_status_map(output: str) -> dict[str, str]:
     return status_map
 
 
+def _aggregate_candidate_statuses(statuses: list[str]) -> str | None:
+    """Aggregate fallback matches conservatively (`FAILED` > `PASSED` > `SKIPPED`)."""
+    if not statuses:
+        return None
+    if "FAILED" in statuses:
+        return "FAILED"
+    if "PASSED" in statuses:
+        return "PASSED"
+    if "SKIPPED" in statuses:
+        return "SKIPPED"
+    return statuses[0]
+
+
+# BUG FIX:
+#   Problem: Real SWE-bench_Verified Parquet datasets (`pytest-dev/pytest-7490`,
+#     `pylint-dev/pylint-6528`) contain two systematic nodeid mismatches against runtime
+#     `pytest -rA` output: (1) whitespace-split truncation inside `[...]` parameters leaving
+#     unclosed `[` prefixes (e.g. `test_skipif_reporting[True,`), and (2) abbreviated leading
+#     slash params (e.g. `test_stdin[/mymodule.py]`) that expand to `/testbed/.../mymodule.py-...`
+#     inside the container.
+#   Resolution: After exact and normalized suffix lookup miss, fall back to:
+#     (1) prefix matching ONLY when brackets are unclosed (`count("[") > count("]")`), and
+#     (2) container path matching inside closed `[...]` ONLY when `param_exp` starts with `/`
+#     (preserving the leading `/` boundary so sibling `mymodule.py-...` is never matched).
+#     Multiple matched candidates aggregate conservatively (`FAILED` > `PASSED` > `SKIPPED`).
+#   Caveats: Never enable prefix matching when brackets are closed (`count("[") == count("]")`),
+#     otherwise unrelated tests sharing a base prefix could falsely match.
 def _lookup_pytest_status(status_map: dict[str, str], expected_id: str) -> str | None:
     if expected_id in status_map:
         return status_map[expected_id]
@@ -439,6 +507,43 @@ def _lookup_pytest_status(status_map: dict[str, str], expected_id: str) -> str |
             "/" + norm_recorded
         ):
             return status
+
+    # Fallback 1: Parquet whitespace-truncated parametrized nodeid with unclosed `[`
+    if "[" in norm_expected and norm_expected.count("[") > norm_expected.count("]"):
+        exp_has_sep = "::" in norm_expected
+        exp_file, exp_test = norm_expected.split("::", 1) if exp_has_sep else ("", "")
+        matched_statuses: list[str] = []
+        for recorded_id, status in status_map.items():
+            norm_recorded = _normalize_nodeid(recorded_id)
+            if norm_recorded.startswith(norm_expected):
+                matched_statuses.append(status)
+                continue
+            if exp_has_sep and "::" in norm_recorded:
+                rec_file, rec_test = norm_recorded.split("::", 1)
+                if rec_file.endswith("/" + exp_file) and rec_test.startswith(exp_test):
+                    matched_statuses.append(status)
+        aggregated = _aggregate_candidate_statuses(matched_statuses)
+        if aggregated is not None:
+            return aggregated
+
+    # Fallback 2: Container-expanded absolute path inside closed `[...]` parameter
+    if norm_expected.endswith("]") and "[" in norm_expected:
+        base_exp, param_exp = norm_expected[:-1].split("[", 1)
+        if param_exp.startswith("/") and len(param_exp) > 1:
+            param_pattern = re.compile(re.escape(param_exp) + r"(?:$|[^A-Za-z0-9_.])")
+            matched_statuses = []
+            for recorded_id, status in status_map.items():
+                norm_recorded = _normalize_nodeid(recorded_id)
+                if not (norm_recorded.endswith("]") and "[" in norm_recorded):
+                    continue
+                base_rec, param_rec = norm_recorded[:-1].split("[", 1)
+                if (
+                    base_rec == base_exp or base_rec.endswith("/" + base_exp)
+                ) and param_pattern.search(param_rec):
+                    matched_statuses.append(status)
+            aggregated = _aggregate_candidate_statuses(matched_statuses)
+            if aggregated is not None:
+                return aggregated
 
     # Collection-level ERROR on the containing test file
     if "::" in norm_expected:
