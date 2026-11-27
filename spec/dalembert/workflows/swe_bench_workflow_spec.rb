@@ -400,6 +400,8 @@ RSpec.describe Dalembert::Workflows::SweBenchWorkflow do
       expect(stage_system_prompts[:swe_bench_locate]).to include("Do NOT run git history archaeology")
       expect(stage_system_prompts[:swe_bench_reproduce]).to include("Command rules for run_verification: pass single-line commands only")
       expect(stage_system_prompts[:swe_bench_reproduce]).to include("git show, git stash, git grep")
+      expect(stage_system_prompts[:swe_bench_patch_and_verify]).to include("Prefer `edit_file(path, old_string, new_string)`")
+      expect(stage_system_prompts[:swe_bench_patch_and_verify]).to include("ClassName.method_name")
       expect(stage_system_prompts[:swe_bench_patch_and_verify]).to include("NEVER pass a class name to `replace_symbol`")
       expect(stage_system_prompts[:swe_bench_patch_and_verify]).to include("__getstate__")
       expect(stage_system_prompts[:swe_bench_patch_and_verify]).to include("Pass single-line commands only to `run_verification`")
