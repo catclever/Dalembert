@@ -7,6 +7,7 @@ Runs cleanly on Python 3 stdlib without installing `modal` or `pyarrow`.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import json
 import sys
@@ -187,10 +188,38 @@ class EvalSpecsDirectivesAndCommandTests(unittest.TestCase):
                 pass_to_pass=[f"{test_file}::test_regression"],
             )
             self.assertNotIn("--no-header", cmd)
-            self.assertEqual(
-                cmd,
-                f"/opt/miniconda3/envs/testbed/bin/pytest -rA --tb=short -p no:cacheprovider {test_file}",
-            )
+            if repo == "astropy/astropy":
+                self.assertEqual(
+                    cmd,
+                    "/opt/miniconda3/envs/testbed/bin/pytest -rA --tb=short "
+                    f"-o addopts= -p no:cacheprovider -W ignore::DeprecationWarning {test_file}",
+                )
+            else:
+                self.assertEqual(
+                    cmd,
+                    f"/opt/miniconda3/envs/testbed/bin/pytest -rA --tb=short -p no:cacheprovider {test_file}",
+                )
+
+    def test_astropy_eval_command_overrides_addopts_and_ignores_deprecation_warnings(self) -> None:
+        astropy_patch = (
+            "diff --git a/astropy/units/tests/test_quantity.py b/astropy/units/tests/test_quantity.py\n"
+            "--- a/astropy/units/tests/test_quantity.py\n"
+            "+++ b/astropy/units/tests/test_quantity.py\n"
+            "@@ -1 +1,2 @@\n"
+        )
+        expected = (
+            "/opt/miniconda3/envs/testbed/bin/pytest -rA --tb=short "
+            "-o addopts= -p no:cacheprovider -W ignore::DeprecationWarning "
+            "astropy/units/tests/test_quantity.py"
+        )
+        self.assertEqual(
+            eval_specs.build_eval_command("astropy/astropy", astropy_patch),
+            expected,
+        )
+        self.assertEqual(
+            eval_specs.build_eval_command("astropy__astropy-8872", astropy_patch),
+            expected,
+        )
 
     def test_extract_patch_target_paths_handles_modify_delete_new_rename_and_dedup(self) -> None:
         patch_text = "\n".join(
@@ -654,14 +683,21 @@ class BatchSamplingDryRunAndExecutionTests(unittest.TestCase):
 
         batch_args = modal_batch.build_arg_parser().parse_args([])
         self.assertEqual(batch_args.concurrency, 2)
-        self.assertEqual(batch_args.sandbox_timeout, 780)
-        self.assertEqual(batch_args.agent_timeout, 540)
+        self.assertEqual(batch_args.max_turns, 120)
+        self.assertEqual(batch_args.sandbox_timeout, 900)
+        self.assertEqual(batch_args.agent_timeout, 720)
         self.assertFalse(batch_args.re_eval)
         self.assertFalse(batch_args.allow_eval_network)
 
+        run_batch_params = inspect.signature(modal_batch.run_batch).parameters
+        self.assertEqual(run_batch_params["max_turns"].default, 120)
+        self.assertEqual(run_batch_params["agent_timeout"].default, 720)
+        self.assertEqual(run_batch_params["sandbox_timeout"].default, 900)
+
         canary_args = modal_canary.build_arg_parser().parse_args([])
-        self.assertEqual(canary_args.sandbox_timeout, 780)
-        self.assertEqual(canary_args.agent_timeout, 540)
+        self.assertEqual(canary_args.max_turns, 120)
+        self.assertEqual(canary_args.sandbox_timeout, 900)
+        self.assertEqual(canary_args.agent_timeout, 720)
         self.assertFalse(canary_args.eval_only)
         self.assertFalse(canary_args.allow_eval_network)
 
@@ -1598,6 +1634,109 @@ class ModalCanaryMultiRepoExecutionTests(unittest.TestCase):
             self.assertFalse(res["eval_summary"]["resolved"])
             self.assertIn("TimeoutError", res["eval_summary"]["eval_error"])
             eval_sb.terminate.assert_called_once()
+
+    def test_execute_instance_exports_setuptools_stdlib_only_for_astropy(self) -> None:
+        def _run_for_instance(instance: dict[str, Any], test_nodeid: str) -> tuple[str, str]:
+            solver_sb = mock.MagicMock()
+            solver_sb.exec.side_effect = [
+                self._make_fake_proc("enginedge 0.4.0\n", "", 0),
+                self._make_fake_proc("", "", 0),
+                self._make_fake_proc("", "", 0),
+                self._make_fake_proc(
+                    "Phase 1/3 [:locate]\nPhase 2/3 [:reproduce]\nPhase 3/3 [:patch_and_verify]\n",
+                    "",
+                    0,
+                ),
+                self._make_fake_proc("diff --git a/src.py b/src.py\n+fix\n", "", 0),
+                self._make_fake_proc(" M src.py\n", "", 0),
+            ]
+            eval_sb = mock.MagicMock()
+            eval_sb.exec.side_effect = [
+                self._make_fake_proc("", "", 0),
+                self._make_fake_proc("", "", 0),
+                self._make_fake_proc(
+                    "=========================== short test summary info ============================\n"
+                    f"PASSED {test_nodeid}\n",
+                    "",
+                    0,
+                ),
+            ]
+            fake_modal = mock.MagicMock()
+            fake_modal.Sandbox.create.return_value = eval_sb
+
+            with tempfile.TemporaryDirectory() as tmp:
+                run_dir = Path(tmp) / instance["instance_id"]
+                with (
+                    mock.patch.object(modal_canary, "_import_modal", return_value=fake_modal),
+                    mock.patch.object(
+                        modal_canary,
+                        "create_solver_sandbox",
+                        return_value=(solver_sb, "img:latest", mock.MagicMock()),
+                    ),
+                ):
+                    res = modal_canary.execute_instance(
+                        instance,
+                        app=mock.MagicMock(),
+                        enginedge_bin="/bin/true",
+                        ws_url="wss://example.invalid",
+                        auth_token="secret",
+                        profile="default",
+                        model="hy4",
+                        max_turns=120,
+                        agent_timeout=720,
+                        sandbox_timeout=900,
+                        run_dir=run_dir,
+                    )
+            self.assertTrue(res["resolved"])
+            solve_script_arg = solver_sb.exec.call_args_list[3].args[2]
+            eval_script_arg = eval_sb.exec.call_args_list[2].args[2]
+            return solve_script_arg, eval_script_arg
+
+        astropy_inst = {
+            "instance_id": "astropy__astropy-8872",
+            "base_commit": "b750a0e6",
+            "problem_statement": "Quantity should preserve float16 dtype",
+            "test_patch": (
+                "diff --git a/astropy/units/tests/test_quantity.py b/astropy/units/tests/test_quantity.py\n"
+                "--- a/astropy/units/tests/test_quantity.py\n"
+                "+++ b/astropy/units/tests/test_quantity.py\n"
+                "@@ -1 +1,2 @@\n"
+            ),
+            "FAIL_TO_PASS": ["astropy/units/tests/test_quantity.py::test_float16_preserved"],
+            "PASS_TO_PASS": [],
+        }
+        astropy_solve, astropy_eval = _run_for_instance(
+            astropy_inst, "astropy/units/tests/test_quantity.py::test_float16_preserved"
+        )
+        expected_prefix = (
+            f'export PATH="{modal_canary.CONTAINER_ENV_PATH}"\n'
+            "export SETUPTOOLS_USE_DISTUTILS=stdlib\n"
+        )
+        self.assertTrue(astropy_solve.startswith(expected_prefix))
+        self.assertIn(
+            "-o addopts= -p no:cacheprovider -W ignore::DeprecationWarning "
+            "astropy/units/tests/test_quantity.py",
+            astropy_eval,
+        )
+
+        requests_inst = {
+            "instance_id": "psf__requests-2148",
+            "base_commit": "abcdef12",
+            "problem_statement": "Handle socket error cleanly",
+            "test_patch": (
+                "diff --git a/tests/test_requests.py b/tests/test_requests.py\n"
+                "--- a/tests/test_requests.py\n"
+                "+++ b/tests/test_requests.py\n"
+                "@@ -1 +1,2 @@\n"
+            ),
+            "FAIL_TO_PASS": ["tests/test_requests.py::test_socket_error"],
+            "PASS_TO_PASS": [],
+        }
+        requests_solve, requests_eval = _run_for_instance(
+            requests_inst, "tests/test_requests.py::test_socket_error"
+        )
+        self.assertNotIn("SETUPTOOLS_USE_DISTUTILS", requests_solve)
+        self.assertNotIn("-o addopts=", requests_eval)
 
 
 if __name__ == "__main__":

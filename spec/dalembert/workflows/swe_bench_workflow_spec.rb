@@ -37,8 +37,8 @@ Task ID: hub_session_swe_bench_routing_and_budget_005
 1. Problem / Feature Tested:
    - Validates `append_file` and `manage_imports` classification as `:write_local`
      (masked in Stage 1 & 2, unlocked in Stage 3).
-   - Validates `DEFAULT_MAX_TURNS == 45` and Option A segmented turn budgeting
-     (`14` -> `12` -> rollover remainder) across `build_stage_agent` and `execute`.
+   - Validates `DEFAULT_MAX_TURNS` and segmented turn budgeting (`6` -> `5` -> rollover
+     remainder) across `build_stage_agent` and `execute`.
    - Validates turn tracking via `agent.llm.call_with_system` and fallback via
      `tool_turns` / `MAX_TURNS_EXCEEDED_PREFIX`.
    - Validates graceful auto-handoff on `MAX_TURNS_EXCEEDED_PREFIX` vs immediate
@@ -58,6 +58,19 @@ Task ID: harden_swe_bench_retry_prompts_and_sandbox_isolation_011
    - Verifies Stage 1, Stage 2, and Stage 3 system prompts contain anti-archaeology,
      single-line `run_verification`, `replace_symbol` AST safety, and anti-revert /
      anti-full-sweep early-exit rules.
+================================================================================
+=end
+
+=begin
+================================================================================
+Test Suite: Raised Default Turn Budget (120) & Stage 3 Rollover Specs
+Task ID: upgrade_swebench_turn_budget_and_astropy_eval_015
+
+1. Problem / Feature Tested:
+   - Validates `DEFAULT_MAX_TURNS == 120` with Stage 1 (`LOCATE_MAX_CAP = 6`) and
+     Stage 2 (`REPRODUCE_MAX_CAP = 5`) unchanged so all extra budget rolls cleanly
+     into Stage 3 (`115`, `118`, `113`, `114` across rollover/auto-handoff cases).
+   - Validates explicit `max_turns: 45` override remains respected.
 ================================================================================
 =end
 
@@ -154,9 +167,14 @@ RSpec.describe Dalembert::Workflows::SweBenchWorkflow do
   end
 
   describe "#initialize" do
-    it "defaults max_turns to DEFAULT_MAX_TURNS (45)" do
+    it "defaults max_turns to DEFAULT_MAX_TURNS (120)" do
       workflow = described_class.new(tools: all_local_tools)
-      expect(described_class::DEFAULT_MAX_TURNS).to eq(45)
+      expect(described_class::DEFAULT_MAX_TURNS).to eq(120)
+      expect(workflow.max_turns).to eq(120)
+    end
+
+    it "respects an explicit max_turns override" do
+      workflow = described_class.new(tools: all_local_tools, max_turns: 45)
       expect(workflow.max_turns).to eq(45)
     end
   end
@@ -390,11 +408,11 @@ RSpec.describe Dalembert::Workflows::SweBenchWorkflow do
       expect(result).to eq("Patched and verified")
       expect(stage_budgets[:swe_bench_locate]).to eq(6)
       expect(stage_budgets[:swe_bench_reproduce]).to eq(5)
-      expect(stage_budgets[:swe_bench_patch_and_verify]).to eq(40)
+      expect(stage_budgets[:swe_bench_patch_and_verify]).to eq(115)
 
       expect(stage_system_prompts[:swe_bench_locate]).to include("Stage turn budget: up to 6 turns. Call 'send_message'")
       expect(stage_system_prompts[:swe_bench_reproduce]).to include("Stage turn budget: up to 5 turns. Call 'send_message'")
-      expect(stage_system_prompts[:swe_bench_patch_and_verify]).to include("Stage turn budget: up to 40 turns. Call 'send_message'")
+      expect(stage_system_prompts[:swe_bench_patch_and_verify]).to include("Stage turn budget: up to 115 turns. Call 'send_message'")
 
       # Assert Stage 1-3 hardened prompt rules
       expect(stage_system_prompts[:swe_bench_locate]).to include("Do NOT run git history archaeology")
@@ -448,7 +466,7 @@ RSpec.describe Dalembert::Workflows::SweBenchWorkflow do
       expect(stage_budgets).to eq(
         swe_bench_locate: 6,
         swe_bench_reproduce: 5,
-        swe_bench_patch_and_verify: 40
+        swe_bench_patch_and_verify: 115
       )
       expect(forwarded_calls.size).to eq(5)
       expect(forwarded_calls.first[3]).to eq(tools: [])
@@ -522,11 +540,11 @@ RSpec.describe Dalembert::Workflows::SweBenchWorkflow do
       expect(res).to eq("Patch complete")
       expect(http_attempts_by_stage[:swe_bench_locate]).to eq(3)
       expect(recorded_sleeps).to eq([2.0, 5.0])
-      # Stage 1 used 1 logical turn (45 - 1 = 44), Stage 2 used 1 logical turn (44 - 1 = 43)!
+      # Stage 1 used 1 logical turn (120 - 1 = 119), Stage 2 used 1 logical turn (119 - 1 = 118)!
       expect(stage_budgets).to eq(
         swe_bench_locate: 6,
         swe_bench_reproduce: 5,
-        swe_bench_patch_and_verify: 43
+        swe_bench_patch_and_verify: 118
       )
     end
 
@@ -562,7 +580,7 @@ RSpec.describe Dalembert::Workflows::SweBenchWorkflow do
       expect(stage_budgets).to eq(
         swe_bench_locate: 6,
         swe_bench_reproduce: 5,
-        swe_bench_patch_and_verify: 38
+        swe_bench_patch_and_verify: 113
       )
       handoff = context.get(:localization_report)
       expect(handoff).to start_with("[Stage :locate auto-handoff after 6 turn limit]\n")
@@ -600,7 +618,7 @@ RSpec.describe Dalembert::Workflows::SweBenchWorkflow do
       expect(stage_budgets).to eq(
         swe_bench_locate: 6,
         swe_bench_reproduce: 5,
-        swe_bench_patch_and_verify: 39
+        swe_bench_patch_and_verify: 114
       )
       handoff2 = context.get(:reproduction_report)
       expect(handoff2).to start_with("[Stage :reproduce auto-handoff after 5 turn limit]\n")

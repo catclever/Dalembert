@@ -107,13 +107,36 @@ Task ID: harden_swe_bench_retry_prompts_and_sandbox_isolation_011
 ================================================================================
 =end
 
+=begin
+================================================================================
+Feature: Raise Default Turn Budget (`DEFAULT_MAX_TURNS`: 45 -> 120)
+Task ID: upgrade_swebench_turn_budget_and_astropy_eval_015
+
+1. Problem / Feature Implemented:
+   - Benchmark failure analysis showed 3 out of 4 failures hit the 45-turn ceiling
+     mid-Stage-3 while iteratively fixing regressions (by comparison, official
+     mini-SWE-agent defaults to 250 steps).
+
+2. Method / Logic Used:
+   - Raised `DEFAULT_MAX_TURNS` from `45` to `120` while keeping `LOCATE_MAX_CAP = 6`
+     and `REPRODUCE_MAX_CAP = 5` unchanged so Stage 1 & Stage 2 remain tightly
+     capped and all extra budget rolls cleanly into Stage 3 (`:patch_and_verify`,
+     receiving ~109-118 turns depending on Stage 1-2 usage).
+
+3. Caveats & Future Development Considerations:
+   - Explicit `max_turns:` overrides passed via Hub init frames or CLI still take
+     precedence over `DEFAULT_MAX_TURNS`. Pair the 120-turn default with increased
+     solver/sandbox timeouts (`720s` agent / `900s` sandbox) in batch runners.
+================================================================================
+=end
+
 module Dalembert
   module Workflows
     class SweBenchWorkflow
       include Descartes::EventEmitter if defined?(Descartes::EventEmitter)
 
       STAGES = %i[locate reproduce patch_and_verify].freeze
-      DEFAULT_MAX_TURNS = 45
+      DEFAULT_MAX_TURNS = 120
       LOCATE_MAX_CAP = 6
       REPRODUCE_MAX_CAP = 5
       MAX_TURNS_EXCEEDED_PREFIX = "Error: Agent exceeded maximum allowed reasoning turns"

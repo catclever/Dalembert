@@ -183,7 +183,7 @@ RSpec.describe Dalembert::HubExtension do
       expect(final_frame[:result]).to eq("Stage swe_bench_patch_and_verify completed")
     end
 
-    it "supports String-keyed init hashes and defaults cloud_tools to [] when omitted in swe_bench mode" do
+    it "supports String-keyed init hashes and defaults cloud_tools to [] and max_turns to 120 when omitted in swe_bench mode" do
       allow(Dalembert::Agent).to receive(:new).and_wrap_original do |orig, **kwargs|
         agent = orig.call(**kwargs)
         allow(agent).to receive(:execute) { "Done #{kwargs[:name]}" }
@@ -203,7 +203,7 @@ RSpec.describe Dalembert::HubExtension do
       session.thread.join
 
       expect(session.agent).to be_a(Dalembert::Workflows::SweBenchWorkflow)
-      expect(session.agent.max_turns).to eq(45)
+      expect(session.agent.max_turns).to eq(120)
       expect(session.resolved_cloud_tools).to eq([])
       expect(session.agent.phase_tools_for(:patch_and_verify).size).to eq(11)
     end

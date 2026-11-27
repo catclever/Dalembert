@@ -650,8 +650,24 @@ def execute_instance(
         normalize_solver_git_baseline(sb, base_commit, instance_id=instance_id)
         write_remote_b64_file(sb, "/tmp/problem_statement.txt", problem_statement)
 
+        # BUG FIX:
+        #   Problem: On `astropy/astropy` SWE-bench containers, `setuptools==68.0.0`
+        #     intercepts `distutils.version.LooseVersion` and emits a `DeprecationWarning`
+        #     that `astropy/conftest.py` promotes to an exception, causing the Solver's own
+        #     plain `pytest` verification calls to fail during test collection.
+        #   Resolution: Inject `export SETUPTOOLS_USE_DISTUTILS=stdlib` right after `PATH`
+        #     in `solve_script` when `repo == "astropy/astropy"` so child `pytest` calls
+        #     use stdlib `distutils` cleanly without crashing collection.
+        #   Caveats: Scoped exclusively to `astropy/astropy` and injected in `solve_script`
+        #     (keeping `create_solver_sandbox`'s signature unchanged for existing mocks).
+        extra_solver_env = (
+            "export SETUPTOOLS_USE_DISTUTILS=stdlib\n"
+            if repo == "astropy/astropy"
+            else ""
+        )
         solve_script = (
             f'export PATH="{CONTAINER_ENV_PATH}"\n'
+            f"{extra_solver_env}"
             'PROBLEM_TEXT="$(cat /tmp/problem_statement.txt)"\n'
             'exec /usr/local/bin/enginedge --mode eval --hub-url "$DALEMBERT_WS_URL" run '
             f'--task-name "swe_{instance_id}" '
@@ -757,9 +773,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=1)
     parser.add_argument("--profile", default="default")
     parser.add_argument("--model", default="hy4")
-    parser.add_argument("--max-turns", type=int, default=45)
-    parser.add_argument("--agent-timeout", type=int, default=540)
-    parser.add_argument("--sandbox-timeout", type=int, default=780)
+    parser.add_argument("--max-turns", type=int, default=120)
+    parser.add_argument("--agent-timeout", type=int, default=720)
+    parser.add_argument("--sandbox-timeout", type=int, default=900)
     parser.add_argument("--ws-url", default=os.environ.get("DALEMBERT_WS_URL", DEFAULT_WS_URL))
     parser.add_argument("--enginedge-bin", default=DEFAULT_ENGINEDGE_BIN)
     parser.add_argument("--modal-bin", default=DEFAULT_MODAL_BIN)

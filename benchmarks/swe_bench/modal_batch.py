@@ -755,9 +755,9 @@ def run_batch(
     batch_name: str,
     profile: str = "default",
     model: str = "hy4",
-    max_turns: int = 45,
-    agent_timeout: int = 540,
-    sandbox_timeout: int = 780,
+    max_turns: int = 120,
+    agent_timeout: int = 720,
+    sandbox_timeout: int = 900,
     concurrency: int = DEFAULT_CONCURRENCY,
     resume: bool = True,
     retry_errors: bool = False,
@@ -1218,9 +1218,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--profile", default="default")
     parser.add_argument("--model", default="hy4")
-    parser.add_argument("--max-turns", type=int, default=45)
-    parser.add_argument("--agent-timeout", type=int, default=540)
-    parser.add_argument("--sandbox-timeout", type=int, default=780)
+    parser.add_argument("--max-turns", type=int, default=120)
+    parser.add_argument("--agent-timeout", type=int, default=720)
+    parser.add_argument("--sandbox-timeout", type=int, default=900)
     parser.add_argument("--ws-url", default=os.environ.get("DALEMBERT_WS_URL", DEFAULT_WS_URL))
     parser.add_argument("--enginedge-bin", default=DEFAULT_ENGINEDGE_BIN)
     parser.add_argument("--modal-bin", default=DEFAULT_MODAL_BIN)

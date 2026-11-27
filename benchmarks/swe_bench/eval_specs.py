@@ -299,6 +299,23 @@ def build_eval_command(
         )
     if normalized_repo == "sphinx-doc/sphinx":
         return f"/opt/miniconda3/envs/testbed/bin/tox --current-env -epy39 -v -- -rA{args_suffix}"
+    # BUG FIX:
+    #   Problem: On `astropy/astropy` SWE-bench containers (e.g., `astropy__astropy-8872`),
+    #     `setuptools==68.0.0` intercepts `distutils.version.LooseVersion` and raises
+    #     `DeprecationWarning`, `astropy/conftest.py` promotes deprecations to exceptions via
+    #     `enable_deprecations_as_exceptions()`, and `setup.cfg` sets `addopts = -p no:warnings`
+    #     which silently disables bare `-W` flags — causing even the official Gold Patch to
+    #     crash during pytest collection (`0 passed, 2 collection errors`).
+    #   Resolution: Override `setup.cfg`'s `addopts` with `-o addopts=` while passing
+    #     `-W ignore::DeprecationWarning` (verified empirically against `astropy__astropy-8872`
+    #     Gold Patch: `85 passed, 1 xfailed, 0 errors`, `F2P 1/1 + P2P 80/80`).
+    #   Caveats: Only overrides `addopts` (preserving `doctest_plus`, `xfail_strict`,
+    #     `norecursedirs`, etc. from `setup.cfg`).
+    if normalized_repo == "astropy/astropy":
+        return (
+            "/opt/miniconda3/envs/testbed/bin/pytest -rA --tb=short "
+            f"-o addopts= -p no:cacheprovider -W ignore::DeprecationWarning{args_suffix}"
+        )
 
     return f"/opt/miniconda3/envs/testbed/bin/pytest -rA --tb=short -p no:cacheprovider{args_suffix}"
 
