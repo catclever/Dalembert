@@ -52,6 +52,22 @@ class EvalSpecsDirectivesAndCommandTests(unittest.TestCase):
         self.assertEqual(len(eval_specs.SUPPORTED_REPOS), 12)
         self.assertEqual(set(eval_specs.SUPPORTED_REPOS), expected)
 
+    def test_default_eval_network_repos_and_default_eval_block_network(self) -> None:
+        self.assertEqual(eval_specs.DEFAULT_EVAL_NETWORK_REPOS, ("psf/requests",))
+        self.assertFalse(eval_specs.default_eval_block_network("psf/requests"))
+        self.assertFalse(eval_specs.default_eval_block_network("psf__requests-5414"))
+        self.assertFalse(eval_specs.default_eval_block_network(" psf/requests "))
+
+        for repo in eval_specs.SUPPORTED_REPOS:
+            if repo == "psf/requests":
+                self.assertFalse(eval_specs.default_eval_block_network(repo))
+            else:
+                self.assertTrue(eval_specs.default_eval_block_network(repo), msg=repo)
+
+        self.assertTrue(eval_specs.default_eval_block_network("django__django-11099"))
+        self.assertTrue(eval_specs.default_eval_block_network("astropy__astropy-8872"))
+        self.assertTrue(eval_specs.default_eval_block_network("pallets__flask-5014"))
+
     def test_infer_repo_handles_hyphenated_instance_ids_and_explicit_repo(self) -> None:
         self.assertEqual(
             eval_specs.infer_repo({"instance_id": "scikit-learn__scikit-learn-13496"}),
@@ -688,11 +704,14 @@ class BatchSamplingDryRunAndExecutionTests(unittest.TestCase):
         self.assertEqual(batch_args.agent_timeout, 720)
         self.assertFalse(batch_args.re_eval)
         self.assertFalse(batch_args.allow_eval_network)
+        self.assertIsNone(batch_args.allow_network_repos)
+        self.assertFalse(batch_args.strict_offline_eval)
 
         run_batch_params = inspect.signature(modal_batch.run_batch).parameters
         self.assertEqual(run_batch_params["max_turns"].default, 120)
         self.assertEqual(run_batch_params["agent_timeout"].default, 720)
         self.assertEqual(run_batch_params["sandbox_timeout"].default, 900)
+        self.assertFalse(run_batch_params["strict_offline_eval"].default)
 
         canary_args = modal_canary.build_arg_parser().parse_args([])
         self.assertEqual(canary_args.max_turns, 120)
@@ -700,6 +719,13 @@ class BatchSamplingDryRunAndExecutionTests(unittest.TestCase):
         self.assertEqual(canary_args.agent_timeout, 720)
         self.assertFalse(canary_args.eval_only)
         self.assertFalse(canary_args.allow_eval_network)
+        self.assertFalse(canary_args.strict_offline_eval)
+        self.assertIsNone(
+            inspect.signature(modal_canary.evaluate_patch).parameters["eval_block_network"].default
+        )
+        self.assertIsNone(
+            inspect.signature(modal_canary.execute_instance).parameters["eval_block_network"].default
+        )
 
     def test_stratified_selection_covers_all_12_repos_deterministically(self) -> None:
         dataset = self._build_12_repo_dataset(per_repo=3)
@@ -1165,6 +1191,230 @@ class BatchSamplingDryRunAndExecutionTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(run_batch_mock.call_args.kwargs["re_eval"])
             self.assertEqual(run_batch_mock.call_args.kwargs["allow_network_repos"], "psf/requests")
+            self.assertFalse(run_batch_mock.call_args.kwargs["strict_offline_eval"])
+
+    def test_batch_eval_network_default_whitelist_empty_clear_and_strict_offline_override(self) -> None:
+        dataset = self._build_12_repo_dataset(per_repo=1)
+        by_repo = {row["repo"]: row for row in dataset}
+        requests_inst = by_repo["psf/requests"]
+        django_inst = by_repo["django/django"]
+        astropy_inst = by_repo["astropy/astropy"]
+        subset = [requests_inst, django_inst, astropy_inst]
+        billing_ok = lambda: "Metered Cost: $0.50\nCredits: -$0.50\nBilled Cost: $0.00"
+
+        def _make_stub_summary(inst: dict[str, Any], eval_block_network: bool) -> dict[str, Any]:
+            iid = str(inst["instance_id"])
+            return {
+                "instance_id": iid,
+                "repo": inst["repo"],
+                "model_patch": f"diff --git a/src.py b/src.py\n# {iid}\n",
+                "solver_rc": 0,
+                "solver_elapsed_sec": 1.0,
+                "eval_elapsed_sec": 1.0,
+                "audit": {"phases_seen": ["locate"], "cloud_osint_hits": [], "cloud_osint_count": 0},
+                "eval_summary": {"evaluated": True, "resolved": True},
+                "resolved": True,
+                "eval_block_network": eval_block_network,
+                "error": None,
+            }
+
+        def _run_case(
+            tmp_dir: Path,
+            name: str,
+            *,
+            re_eval: bool = False,
+            **batch_kwargs: Any,
+        ) -> dict[str, bool]:
+            recorded: dict[str, bool] = {}
+            rec_lock = threading.Lock()
+            batch_dir = tmp_dir / name
+
+            if re_eval:
+                for inst in subset:
+                    inst_dir = batch_dir / "instances" / inst["instance_id"]
+                    inst_dir.mkdir(parents=True, exist_ok=True)
+                    (inst_dir / "model.patch").write_text("diff --git a/x.py b/x.py\n", encoding="utf-8")
+
+                def fake_eval_exec(
+                    instance: dict[str, Any],
+                    *,
+                    model_patch: str,
+                    app: Any,
+                    eval_block_network: bool,
+                    run_dir: Path,
+                ) -> dict[str, Any]:
+                    with rec_lock:
+                        recorded[instance["repo"]] = eval_block_network
+                    return {
+                        "image": "img:latest",
+                        "eval_cmd": "pytest",
+                        "eval_elapsed_sec": 1.0,
+                        "eval_summary": {"evaluated": True, "resolved": True},
+                        "resolved": True,
+                        "eval_block_network": eval_block_network,
+                    }
+
+                modal_batch.run_batch(
+                    subset,
+                    batch_dir=batch_dir,
+                    batch_name=name,
+                    re_eval=True,
+                    eval_executor=fake_eval_exec,
+                    billing_fetcher=billing_ok,
+                    **batch_kwargs,
+                )
+            else:
+                def fake_exec(instance: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+                    with rec_lock:
+                        recorded[instance["repo"]] = kwargs["eval_block_network"]
+                    return _make_stub_summary(instance, kwargs["eval_block_network"])
+
+                modal_batch.run_batch(
+                    subset,
+                    batch_dir=batch_dir,
+                    batch_name=name,
+                    executor=fake_exec,
+                    billing_fetcher=billing_ok,
+                    **batch_kwargs,
+                )
+            return recorded
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Default whitelist: psf/requests -> False, other repos -> True (normal & re_eval)
+            for re_eval_mode in (False, True):
+                res_default = _run_case(
+                    tmp_path, f"default_reeval_{re_eval_mode}", re_eval=re_eval_mode
+                )
+                self.assertEqual(
+                    res_default,
+                    {
+                        "psf/requests": False,
+                        "django/django": True,
+                        "astropy/astropy": True,
+                    },
+                )
+
+            # 2. Explicit empty string "" clears default whitelist -> all repos offline (True)
+            res_empty_str = _run_case(tmp_path, "empty_str", allow_network_repos="")
+            self.assertEqual(
+                res_empty_str,
+                {
+                    "psf/requests": True,
+                    "django/django": True,
+                    "astropy/astropy": True,
+                },
+            )
+
+            # 3. Explicit empty list [] also clears default whitelist -> all repos offline (True)
+            res_empty_list = _run_case(
+                tmp_path, "empty_list", re_eval=True, allow_network_repos=[]
+            )
+            self.assertEqual(
+                res_empty_list,
+                {
+                    "psf/requests": True,
+                    "django/django": True,
+                    "astropy/astropy": True,
+                },
+            )
+
+            # 4. Explicit repo list replaces default whitelist (django allowed, psf/requests offline)
+            res_custom = _run_case(
+                tmp_path, "custom_repo", allow_network_repos="django/django"
+            )
+            self.assertEqual(
+                res_custom,
+                {
+                    "psf/requests": True,
+                    "django/django": False,
+                    "astropy/astropy": True,
+                },
+            )
+
+            # 5. strict_offline_eval=True wins over defaults, allow_eval_network=True, and allow_network_repos
+            for re_eval_mode in (False, True):
+                res_strict = _run_case(
+                    tmp_path,
+                    f"strict_reeval_{re_eval_mode}",
+                    re_eval=re_eval_mode,
+                    strict_offline_eval=True,
+                    allow_eval_network=True,
+                    allow_network_repos="psf/requests",
+                )
+                self.assertEqual(
+                    res_strict,
+                    {
+                        "psf/requests": True,
+                        "django/django": True,
+                        "astropy/astropy": True,
+                    },
+                )
+
+            # 6. Backward compatibility: legacy fixed-signature custom executor without eval_block_network
+            legacy_calls: list[str] = []
+
+            def legacy_fixed_executor(
+                instance: dict[str, Any],
+                *,
+                app: Any,
+                enginedge_bin: str,
+                ws_url: str,
+                auth_token: str,
+                profile: str,
+                model: str,
+                max_turns: int,
+                agent_timeout: int,
+                sandbox_timeout: int,
+                run_dir: Path,
+            ) -> dict[str, Any]:
+                legacy_calls.append(instance["instance_id"])
+                return _make_stub_summary(instance, True)
+
+            modal_batch.run_batch(
+                [django_inst],
+                batch_dir=tmp_path / "legacy_exec",
+                batch_name="legacy_exec",
+                executor=legacy_fixed_executor,
+                billing_fetcher=billing_ok,
+            )
+            self.assertEqual(legacy_calls, [django_inst["instance_id"]])
+
+            # 7. CLI argument forwarding for --strict-offline-eval and --allow-network-repos ""
+            fixture_path = tmp_path / "fixture.jsonl"
+            fixture_path.write_text(
+                "\n".join(json.dumps(r) for r in subset) + "\n", encoding="utf-8"
+            )
+            with mock.patch.object(
+                modal_batch,
+                "run_batch",
+                return_value={
+                    "batch_name": "cli_strict",
+                    "completed_count": 3,
+                    "selected_count": 3,
+                    "resolved_count": 3,
+                    "pass_at_1": 1.0,
+                    "billing": {"tripped": False},
+                },
+            ) as run_batch_mock:
+                rc = modal_batch.main(
+                    [
+                        "--parquet-path",
+                        str(fixture_path),
+                        "--output-dir",
+                        str(tmp_path / "cli_strict"),
+                        "--re-eval",
+                        "--strict-offline-eval",
+                        "--allow-network-repos",
+                        "",
+                        "--enginedge-bin",
+                        str(tmp_path / "nonexistent_enginedge"),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(run_batch_mock.call_args.kwargs["strict_offline_eval"])
+            self.assertEqual(run_batch_mock.call_args.kwargs["allow_network_repos"], "")
 
 
 class ModalCanaryMultiRepoExecutionTests(unittest.TestCase):
@@ -1370,9 +1620,9 @@ class ModalCanaryMultiRepoExecutionTests(unittest.TestCase):
                 0,
             ),
             # 5. git diff
-            self._make_fake_proc("diff --git a/requests/models.py b/requests/models.py\n+fix\n", "", 0),
+            self._make_fake_proc("diff --git a/src/flask/app.py b/src/flask/app.py\n+fix\n", "", 0),
             # 6. git status --short
-            self._make_fake_proc(" M requests/models.py\n", "", 0),
+            self._make_fake_proc(" M src/flask/app.py\n", "", 0),
         ]
 
         eval_sb = mock.MagicMock()
@@ -1384,8 +1634,8 @@ class ModalCanaryMultiRepoExecutionTests(unittest.TestCase):
             # 3. eval_script
             self._make_fake_proc(
                 "=========================== short test summary info ============================\n"
-                "PASSED tests/test_requests.py::test_fix_case[a-b]\n"
-                "PASSED tests/test_requests.py::test_existing\n",
+                "PASSED tests/test_basic.py::test_fix_case[a-b]\n"
+                "PASSED tests/test_basic.py::test_existing\n",
                 "",
                 0,
             ),
@@ -1396,21 +1646,21 @@ class ModalCanaryMultiRepoExecutionTests(unittest.TestCase):
         base_img_mock = mock.MagicMock()
 
         instance = {
-            "instance_id": "psf__requests-2148",
+            "instance_id": "pallets__flask-5014",
             "base_commit": "abcdef123456",
-            "problem_statement": "Handle socket error cleanly",
+            "problem_statement": "Validate blueprint name cleanly",
             "test_patch": (
-                "diff --git a/tests/test_requests.py b/tests/test_requests.py\n"
-                "--- a/tests/test_requests.py\n"
-                "+++ b/tests/test_requests.py\n"
+                "diff --git a/tests/test_basic.py b/tests/test_basic.py\n"
+                "--- a/tests/test_basic.py\n"
+                "+++ b/tests/test_basic.py\n"
                 "@@ -1 +1,2 @@\n"
             ),
-            "FAIL_TO_PASS": ["tests/test_requests.py::test_fix_case[a-b]"],
-            "PASS_TO_PASS": ["tests/test_requests.py::test_existing"],
+            "FAIL_TO_PASS": ["tests/test_basic.py::test_fix_case[a-b]"],
+            "PASS_TO_PASS": ["tests/test_basic.py::test_existing"],
         }
 
         with tempfile.TemporaryDirectory() as tmp:
-            run_dir = Path(tmp) / "psf__requests-2148"
+            run_dir = Path(tmp) / "pallets__flask-5014"
             with (
                 mock.patch.object(modal_canary, "_import_modal", return_value=fake_modal),
                 mock.patch.object(
@@ -1418,7 +1668,7 @@ class ModalCanaryMultiRepoExecutionTests(unittest.TestCase):
                     "create_solver_sandbox",
                     return_value=(
                         solver_sb,
-                        "ghcr.io/epoch-research/swe-bench.eval.x86_64.psf__requests-2148:latest",
+                        "ghcr.io/epoch-research/swe-bench.eval.x86_64.pallets__flask-5014:latest",
                         base_img_mock,
                     ),
                 ) as create_solver_mock,
@@ -1455,22 +1705,156 @@ class ModalCanaryMultiRepoExecutionTests(unittest.TestCase):
             self.assertIn("/usr/local/bin/enginedge --mode eval", solver_exec_calls[3].args[2])
             self.assertEqual(solver_exec_calls[3].kwargs["timeout"], 600)
 
-            # Verify eval_sb uses block_network=True and isolates only test_patch targets (no git checkout -f)
+            # Verify non-whitelisted repo eval_sb uses block_network=True and isolates only test_patch targets
             self.assertTrue(fake_modal.Sandbox.create.call_args.kwargs["block_network"])
             eval_script_arg = eval_sb.exec.call_args_list[2].args[2]
             self.assertNotIn("git checkout -f", eval_script_arg)
             self.assertIn("git clean -fd", eval_script_arg)
-            self.assertIn("tests/test_requests.py", eval_script_arg)
+            self.assertIn("tests/test_basic.py", eval_script_arg)
 
             solver_sb.terminate.assert_called_once()
             eval_sb.terminate.assert_called_once()
-            self.assertEqual(res["repo"], "psf/requests")
+            self.assertEqual(res["repo"], "pallets/flask")
             self.assertTrue(res["resolved"])
             self.assertTrue(res["eval_block_network"])
             self.assertEqual(res["audit"]["phases_seen"], ["locate", "reproduce", "patch_and_verify"])
             self.assertEqual(res["audit"]["cloud_osint_count"], 0)
             self.assertTrue((run_dir / "model.patch").is_file())
             self.assertTrue((run_dir / "eval_output.log").is_file())
+
+    def test_evaluate_patch_and_canary_cli_network_defaults_and_strict_offline_override(self) -> None:
+        requests_instance = {
+            "instance_id": "psf__requests-5414",
+            "repo": "psf/requests",
+            "base_commit": "abcdef12",
+            "problem_statement": "InvalidURL on empty label",
+            "test_patch": (
+                "diff --git a/tests/test_requests.py b/tests/test_requests.py\n"
+                "--- a/tests/test_requests.py\n"
+                "+++ b/tests/test_requests.py\n"
+                "@@ -1 +1,2 @@\n"
+            ),
+            "FAIL_TO_PASS": ["tests/test_requests.py::TestTimeout::test_connect_timeout"],
+            "PASS_TO_PASS": [],
+        }
+        django_instance = {
+            "instance_id": "django__django-11099",
+            "repo": "django/django",
+            "base_commit": "123456ab",
+            "problem_statement": "Username validator trailing newline",
+            "test_patch": (
+                "diff --git a/tests/auth_tests/test_validators.py b/tests/auth_tests/test_validators.py\n"
+                "--- a/tests/auth_tests/test_validators.py\n"
+                "+++ b/tests/auth_tests/test_validators.py\n"
+                "@@ -1 +1,2 @@\n"
+            ),
+            "FAIL_TO_PASS": ["test_ascii_validator (auth_tests.test_validators.UsernameValidatorsTests)"],
+            "PASS_TO_PASS": [],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            def _run_eval(inst: dict[str, Any], out_text: str, **kwargs: Any) -> tuple[dict[str, Any], Any]:
+                eval_sb = mock.MagicMock()
+                eval_sb.exec.side_effect = [
+                    self._make_fake_proc("", "", 0),
+                    self._make_fake_proc("", "", 0),
+                    self._make_fake_proc(out_text, "", 0),
+                ]
+                fake_modal = mock.MagicMock()
+                fake_modal.Sandbox.create.return_value = eval_sb
+                with mock.patch.object(modal_canary, "_import_modal", return_value=fake_modal):
+                    res = modal_canary.evaluate_patch(
+                        inst,
+                        model_patch="diff --git a/src.py b/src.py\n+fix\n",
+                        app=mock.MagicMock(),
+                        base_image=mock.MagicMock(),
+                        run_dir=tmp_path / inst["instance_id"],
+                        **kwargs,
+                    )
+                return res, fake_modal
+
+            # 1. psf/requests defaults to block_network=False
+            req_out = (
+                "=========================== short test summary info ============================\n"
+                "PASSED tests/test_requests.py::TestTimeout::test_connect_timeout\n"
+            )
+            res_req_default, modal_req_default = _run_eval(requests_instance, req_out)
+            self.assertFalse(modal_req_default.Sandbox.create.call_args.kwargs["block_network"])
+            self.assertFalse(res_req_default["eval_block_network"])
+            self.assertTrue(res_req_default["resolved"])
+
+            # 2. Explicit eval_block_network=True forces psf/requests offline
+            res_req_strict, modal_req_strict = _run_eval(
+                requests_instance, req_out, eval_block_network=True
+            )
+            self.assertTrue(modal_req_strict.Sandbox.create.call_args.kwargs["block_network"])
+            self.assertTrue(res_req_strict["eval_block_network"])
+
+            # 3. Non-whitelisted repo (django/django) defaults to block_network=True
+            dj_out = "test_ascii_validator (auth_tests.test_validators.UsernameValidatorsTests) ... ok\n"
+            res_dj_default, modal_dj_default = _run_eval(django_instance, dj_out)
+            self.assertTrue(modal_dj_default.Sandbox.create.call_args.kwargs["block_network"])
+            self.assertTrue(res_dj_default["eval_block_network"])
+            self.assertTrue(res_dj_default["resolved"])
+
+            # 4. modal_canary.main CLI flags: default (None) vs --strict-offline-eval (True) vs --allow-eval-network (False)
+            patch_path = tmp_path / "req.patch"
+            patch_path.write_text("diff --git a/requests/models.py b/requests/models.py\n+fix\n", encoding="utf-8")
+
+            for cli_flags, expected_arg in (
+                ([], None),
+                (["--strict-offline-eval"], True),
+                (["--allow-eval-network"], False),
+                (["--strict-offline-eval", "--allow-eval-network"], True),
+            ):
+                fake_modal = mock.MagicMock()
+                resolved_flag = (
+                    eval_specs.default_eval_block_network("psf/requests")
+                    if expected_arg is None
+                    else expected_arg
+                )
+                with (
+                    mock.patch.object(modal_canary, "__file__", str(tmp_path / "modal_canary.py")),
+                    mock.patch.object(
+                        modal_canary,
+                        "run_billing_summary",
+                        return_value="Metered Cost: $0.10\nCredits: -$0.10\nBilled Cost: $0.00",
+                    ),
+                    mock.patch.object(
+                        modal_canary, "load_swebench_instance", return_value=requests_instance
+                    ),
+                    mock.patch.object(modal_canary, "_import_modal", return_value=fake_modal),
+                    mock.patch.object(
+                        modal_canary,
+                        "evaluate_patch",
+                        return_value={
+                            "image": "img:latest",
+                            "eval_cmd": "pytest",
+                            "eval_elapsed_sec": 2.0,
+                            "eval_summary": {"evaluated": True, "resolved": True},
+                            "resolved": True,
+                            "eval_block_network": resolved_flag,
+                        },
+                    ) as eval_mock,
+                ):
+                    rc = modal_canary.main(
+                        [
+                            "--instance-id",
+                            "psf__requests-5414",
+                            "--eval-only",
+                            "--patch-file",
+                            str(patch_path),
+                            *cli_flags,
+                        ]
+                    )
+                self.assertEqual(rc, 0, msg=f"flags={cli_flags}")
+                self.assertEqual(
+                    eval_mock.call_args.kwargs["eval_block_network"],
+                    expected_arg,
+                    msg=f"flags={cli_flags}",
+                )
 
     def test_execute_instance_salvages_patch_and_evaluates_when_solver_times_out(self) -> None:
         timeout_proc = mock.MagicMock()

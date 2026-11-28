@@ -25,6 +25,18 @@ SUPPORTED_REPOS: tuple[str, ...] = (
     "pallets/flask",
 )
 
+# Default Clean Evaluation Sandbox network whitelist:
+#   1. Problem: `psf/requests` test suites (e.g. `TestTimeout` blackhole IP tests in
+#      `psf__requests-5414`) fail immediately with `ENETUNREACH` instead of raising
+#      `ConnectTimeout` when Modal enforces `block_network=True`. Clean Evaluation runs
+#      strictly AFTER the Solver Sandbox exits, so there is zero data-leakage risk.
+#   2. Resolution: Whitelist `psf/requests` in `DEFAULT_EVAL_NETWORK_REPOS` and expose
+#      `default_eval_block_network(repo)` so `modal_canary` and `modal_batch` enable
+#      eval network for `psf/requests` by default, while supporting `--strict-offline-eval`
+#      and `--allow-network-repos ""` overrides to force strict offline evaluation.
+#   3. Caveats: All other 11 repositories remain strictly `block_network=True` by default.
+DEFAULT_EVAL_NETWORK_REPOS: tuple[str, ...] = ("psf/requests",)
+
 NON_TEST_ASSET_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".txt",
@@ -89,6 +101,11 @@ def infer_repo_from_instance_id(instance_id: str) -> str:
         repo_name = re.sub(r"-\d+$", "", rest)
         return f"{owner}/{repo_name}"
     return raw
+
+
+def default_eval_block_network(repo: str) -> bool:
+    """Return True if Clean Evaluation Sandbox should block outbound network by default for `repo`."""
+    return infer_repo_from_instance_id(repo) not in DEFAULT_EVAL_NETWORK_REPOS
 
 
 def infer_repo(instance_or_id: dict[str, Any] | str) -> str:

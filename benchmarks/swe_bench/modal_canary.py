@@ -408,7 +408,7 @@ def evaluate_patch(
     image_tag: str = "",
     eval_timeout: int = 280,
     sandbox_timeout: int = 300,
-    eval_block_network: bool = True,
+    eval_block_network: bool | None = None,
     run_dir: Path,
 ) -> dict[str, Any]:
     """
@@ -425,6 +425,22 @@ def evaluate_patch(
     test_patch = str(normalized.get("test_patch") or "")
     fail_to_pass = list(normalized["FAIL_TO_PASS"])
     pass_to_pass = list(normalized["PASS_TO_PASS"])
+
+    # Clean Evaluation Sandbox network isolation policy:
+    #   1. Problem: `psf/requests` suites (e.g. `TestTimeout` blackhole IP tests in
+    #      `psf__requests-5414`) hit immediate `ENETUNREACH` under `block_network=True`.
+    #      Because Clean Evaluation executes only AFTER the Solver Sandbox exits,
+    #      enabling network here carries zero data-leakage risk.
+    #   2. Resolution: Default `eval_block_network=None` to
+    #      `eval_specs.default_eval_block_network(repo)` (`False` for
+    #      `DEFAULT_EVAL_NETWORK_REPOS`, `True` otherwise), while honoring explicit
+    #      boolean overrides (`--strict-offline-eval` -> `True`, `--allow-eval-network` -> `False`).
+    #   3. Caveats: All other 11 SWE-bench repositories remain strictly `block_network=True` by default.
+    effective_block_network = (
+        eval_specs.default_eval_block_network(repo)
+        if eval_block_network is None
+        else bool(eval_block_network)
+    )
 
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -461,13 +477,13 @@ def evaluate_patch(
             "eval_elapsed_sec": 0.0,
             "eval_summary": eval_summary,
             "resolved": False,
-            "eval_block_network": eval_block_network,
+            "eval_block_network": effective_block_network,
         }
 
     modal = _import_modal()
     print(
         f"\n[Eval:{instance_id}] Launching Clean Official Evaluation Sandbox "
-        f"(timeout={sandbox_timeout}s, cpu=2.0, memory=4096MB, block_network={eval_block_network})"
+        f"(timeout={sandbox_timeout}s, cpu=2.0, memory=4096MB, block_network={effective_block_network})"
     )
     t_eval = time.time()
 
@@ -480,7 +496,7 @@ def evaluate_patch(
             timeout=sandbox_timeout,
             cpu=2.0,
             memory=4096,
-            block_network=eval_block_network,
+            block_network=effective_block_network,
             env={"PATH": CONTAINER_ENV_PATH},
         )
     else:
@@ -499,7 +515,7 @@ def evaluate_patch(
                     timeout=sandbox_timeout,
                     cpu=2.0,
                     memory=4096,
-                    block_network=eval_block_network,
+                    block_network=effective_block_network,
                     env={"PATH": CONTAINER_ENV_PATH},
                 )
                 used_image_tag = cand_tag
@@ -573,7 +589,7 @@ def evaluate_patch(
         "eval_elapsed_sec": round(eval_elapsed, 2),
         "eval_summary": eval_summary,
         "resolved": bool(eval_summary.get("resolved", False)),
-        "eval_block_network": eval_block_network,
+        "eval_block_network": effective_block_network,
     }
 
 
@@ -590,7 +606,7 @@ def execute_instance(
     agent_timeout: int,
     sandbox_timeout: int,
     run_dir: Path,
-    eval_block_network: bool = True,
+    eval_block_network: bool | None = None,
 ) -> dict[str, Any]:
     """
     Execute a single SWE-bench_Verified instance across Solver + Clean Evaluation Modal
@@ -795,7 +811,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--allow-eval-network",
         action="store_true",
         default=False,
-        help="Allow outbound network access inside evaluation sandbox (default: offline block_network=True)",
+        help=(
+            "Force outbound network access (block_network=False) inside evaluation sandbox for all "
+            "repositories (by default only eval_specs.DEFAULT_EVAL_NETWORK_REPOS ['psf/requests'] "
+            "allows network; the other 11 repos stay offline block_network=True)"
+        ),
+    )
+    parser.add_argument(
+        "--strict-offline-eval",
+        action="store_true",
+        default=False,
+        help=(
+            "Force offline evaluation (block_network=True) for ALL repositories, overriding "
+            "the default network whitelist (e.g. psf/requests) and --allow-eval-network"
+        ),
     )
     return parser
 
@@ -822,7 +851,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: EnginEdge binary not found at {args.enginedge_bin}", file=sys.stderr)
         return 1
 
-    eval_block_network = not args.allow_eval_network
+    if args.strict_offline_eval:
+        eval_block_network: bool | None = True
+    elif args.allow_eval_network:
+        eval_block_network = False
+    else:
+        eval_block_network = None
+
     run_dir = Path(__file__).resolve().parent / "runs" / args.instance_id
     run_dir.mkdir(parents=True, exist_ok=True)
 

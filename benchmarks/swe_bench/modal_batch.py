@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import inspect
 import json
 import os
 import random
@@ -82,6 +83,18 @@ def _import_modal() -> Any:
     import modal  # type: ignore[import-not-found]
 
     return modal
+
+
+def _executor_accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    """Return True if `fn` accepts `kwarg_name` explicitly or via `**kwargs`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+            return True
+    return False
 
 
 def clamp_concurrency(val: int) -> int:
@@ -773,6 +786,7 @@ def run_batch(
     re_eval_instances: str | list[str] | None = None,
     allow_eval_network: bool = False,
     allow_network_repos: str | list[str] | None = None,
+    strict_offline_eval: bool = False,
     billing_fetcher: Callable[[], str] | None = None,
     dispatch_stagger_sec: float | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -788,10 +802,26 @@ def run_batch(
     bill_fn = billing_fetcher or (lambda: run_billing_summary(modal_bin))
     breaker = BillingCircuitBreaker(max_budget_usd=max_budget_usd, billing_fetcher=bill_fn)
 
-    allow_network_repo_set = {
-        eval_specs.infer_repo_from_instance_id(r)
-        for r in parse_repo_spec(allow_network_repos)
-    }
+    # Resolve Clean Evaluation Sandbox network whitelist policy:
+    #   1. Problem: `psf/requests` suites (e.g. `TestTimeout` blackhole IP tests in
+    #      `psf__requests-5414`) hit immediate `ENETUNREACH` under `block_network=True`.
+    #      Clean Evaluation executes strictly AFTER Solver exits (zero data-leakage risk).
+    #   2. Resolution: Default `allow_network_repos=None` to
+    #      `eval_specs.DEFAULT_EVAL_NETWORK_REPOS` (`psf/requests`). Explicit
+    #      `--allow-network-repos ""` (or `[]`) clears the default whitelist, and
+    #      `--strict-offline-eval` overrides all defaults and allow flags to force
+    #      `block_network=True` for every repository.
+    #   3. Caveats: All other 11 repositories remain strictly `block_network=True` by default.
+    if allow_network_repos is None:
+        allow_network_repo_set = {
+            eval_specs.infer_repo_from_instance_id(r)
+            for r in eval_specs.DEFAULT_EVAL_NETWORK_REPOS
+        }
+    else:
+        allow_network_repo_set = {
+            eval_specs.infer_repo_from_instance_id(r)
+            for r in parse_repo_spec(allow_network_repos)
+        }
 
     if dispatch_stagger_sec is None:
         is_mocked = (eval_executor is not None) if re_eval else (executor is not None)
@@ -962,9 +992,12 @@ def run_batch(
         repo = eval_specs.infer_repo(inst)
         inst_dir = instances_root / iid
         inst_dir.mkdir(parents=True, exist_ok=True)
-        inst_eval_block_network = not (
-            allow_eval_network or repo in allow_network_repo_set
-        )
+        if strict_offline_eval:
+            inst_eval_block_network = True
+        elif allow_eval_network:
+            inst_eval_block_network = False
+        else:
+            inst_eval_block_network = repo not in allow_network_repo_set
         t_inst = time.time()
 
         if re_eval:
@@ -985,7 +1018,12 @@ def run_batch(
                     "sandbox_timeout": sandbox_timeout,
                     "run_dir": inst_dir,
                 }
-                if inst_executor is execute_instance or not inst_eval_block_network:
+                if (
+                    inst_executor is execute_instance
+                    or not inst_eval_block_network
+                    or strict_offline_eval
+                    or _executor_accepts_kwarg(inst_executor, "eval_block_network")
+                ):
                     exec_kwargs["eval_block_network"] = inst_eval_block_network
                 result = inst_executor(inst, **exec_kwargs)
             except Exception as exc:
@@ -1197,12 +1235,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--allow-eval-network",
         action="store_true",
         default=False,
-        help="Allow outbound network access in evaluation sandboxes for all instances (default: offline)",
+        help=(
+            "Allow outbound network access in evaluation sandboxes for all instances "
+            "(default: enabled only for eval_specs.DEFAULT_EVAL_NETWORK_REPOS ['psf/requests']; "
+            "other 11 repos stay offline)"
+        ),
     )
     parser.add_argument(
         "--allow-network-repos",
         default=None,
-        help="Comma-separated repositories allowed outbound network access during evaluation",
+        help=(
+            "Comma-separated repositories allowed outbound network access during evaluation "
+            "(default: psf/requests; pass \"\" to disable the default whitelist and keep all 12 repos offline)"
+        ),
+    )
+    parser.add_argument(
+        "--strict-offline-eval",
+        action="store_true",
+        default=False,
+        help=(
+            "Force offline evaluation (block_network=True) for ALL repositories, overriding "
+            "the default network whitelist (e.g. psf/requests), --allow-network-repos, and --allow-eval-network"
+        ),
     )
     parser.add_argument(
         "--max-budget-usd",
@@ -1291,6 +1345,7 @@ def main(argv: list[str] | None = None) -> int:
         re_eval_instances=args.re_eval_instances,
         allow_eval_network=args.allow_eval_network,
         allow_network_repos=args.allow_network_repos,
+        strict_offline_eval=args.strict_offline_eval,
     )
 
     print("\n=== BATCH SUMMARY ===")
