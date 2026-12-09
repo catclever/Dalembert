@@ -50,6 +50,31 @@ Task ID: hub_session_swe_bench_routing_and_budget_005
 ================================================================================
 =end
 
+=begin
+================================================================================
+Feature: Forward Guardrails Toggle & Token Usage Stream Events in HubExtension
+Task ID: implement_token_telemetry_and_runtime_guardrails_021
+
+1. Problem / Feature Implemented:
+   - Hub `init` payloads needed to pass `guardrails` (`true`/`false`/`"off"`/`"0"`)
+     into `Dalembert::Workflows::SweBenchWorkflow` for controlled A/B evaluations.
+   - Structured `:token_usage` events emitted by `SweBenchWorkflow` should also be
+     forwarded over the Hub WebSocket `stream_event` channel cleanly.
+
+2. Method / Logic Used:
+   - Checks `payload_key?(payload, :guardrails, "guardrails")` in `handle_init`
+     (using `payload_fetch` so boolean `false` is preserved!) and forwards
+     `:guardrails` to `SweBenchWorkflow.new` only when explicitly present and
+     non-nil.
+   - Subscribes to `:token_usage` inside `wire_agent_event_streams` with an exact
+     1-arg block, emitting `stream_event` `"token_usage"`.
+
+3. Caveats & Future Development Considerations:
+   - Never use `first_present_value` or `||` when reading boolean `guardrails`, as
+     `false` is falsy in Ruby.
+================================================================================
+=end
+
 module Dalembert
   module HubExtension
     CLOUD_TOOL_LOOKUP = Dalembert::Agent::CLOUD_TOOL_MAP.merge(
@@ -123,6 +148,9 @@ module Dalembert
                         end
         max_turns = raw_max_turns.to_i > 0 ? raw_max_turns.to_i : default_turns
 
+        has_guardrails = payload_key?(payload, :guardrails, "guardrails")
+        raw_guardrails = payload_fetch(payload, :guardrails, "guardrails")
+
         disabled_downcased = @disabled_tools.map(&:downcase)
         remote_tools = build_filtered_remote_tools(
           payload_fetch(payload, :tools, "tools"),
@@ -143,7 +171,7 @@ module Dalembert
         )
 
         @agent = if %w[swe_bench bug_hunter].include?(mode)
-                   Dalembert::Workflows::SweBenchWorkflow.new(
+                   workflow_kwargs = {
                      profile_name: profile_name,
                      model: model,
                      tools: remote_tools,
@@ -152,7 +180,11 @@ module Dalembert
                      system_prompt: system_prompt,
                      max_turns: max_turns,
                      logger: @logger
-                   )
+                   }
+                   if has_guardrails && !raw_guardrails.nil? && !(raw_guardrails.is_a?(String) && raw_guardrails.strip.empty?)
+                     workflow_kwargs[:guardrails] = raw_guardrails
+                   end
+                   Dalembert::Workflows::SweBenchWorkflow.new(**workflow_kwargs)
                  else
                    agent_kwargs = {
                      name: :"hub_agent_#{@session_id}",
@@ -299,6 +331,9 @@ module Dalembert
         end
         agent.on(:phase_change) do |stage|
           send_message(Descartes::Hub::Protocol.build(:stream_event, event: "phase_change", data: stage.to_s))
+        end
+        agent.on(:token_usage) do |data|
+          send_message(Descartes::Hub::Protocol.build(:stream_event, event: "token_usage", data: data))
         end
       end
 

@@ -2,6 +2,7 @@
 
 require "json"
 require "logger"
+require "ostruct"
 require "rspec"
 
 =begin
@@ -22,6 +23,20 @@ Task ID: hub_session_swe_bench_routing_and_budget_005
    - Verifies `handle_execute_tool` blocks disabled/excluded cloud tools (including
      aliases) and preserves non-`swe_bench` default cloud tool mounting when
      `cloud_tools` is omitted.
+================================================================================
+=end
+
+=begin
+================================================================================
+Test Suite: Hub Extension Guardrails Forwarding & Token Usage Streaming Specs
+Task ID: implement_token_telemetry_and_runtime_guardrails_021
+
+1. Problem / Feature Tested:
+   - Verifies `guardrails` (`false` / `"off"`) in `init` payload is forwarded to
+     `SweBenchWorkflow` without breaking existing calls when omitted.
+   - Verifies `:token_usage` events from `SweBenchWorkflow` are forwarded over
+     Hub WebSocket `stream_event` (`event: "token_usage"`) alongside `[TOKEN_USAGE]`
+     via `"thought"`.
 ================================================================================
 =end
 
@@ -134,6 +149,7 @@ RSpec.describe Dalembert::HubExtension do
       expect(workflow).to be_a(Dalembert::Workflows::SweBenchWorkflow)
       expect(workflow.model).to eq("hy4")
       expect(workflow.max_turns).to eq(45)
+      expect(workflow.guardrails).to be true
       expect(session.mode).to eq("swe_bench")
       expect(session.resolved_cloud_tools).to eq([])
 
@@ -157,13 +173,11 @@ RSpec.describe Dalembert::HubExtension do
         "run_verification", "replace_symbol", "manage_imports", "write_file", "append_file"
       )
 
-      # Verify cloud tools and ping/echo are absent across all 3 stages
       cloud_tool_names = Dalembert::Agent::ALL_CLOUD_TOOLS.map(&:tool_name)
       [locate_names, reproduce_names, patch_names].each do |names|
         expect(names).not_to include("ping", "echo", *cloud_tool_names)
       end
 
-      # Verify stage agents mounted during execution had exact 6 -> 7 -> 11 tool counts
       expect(stage_tools[:swe_bench_locate].map(&:tool_name)).to match_array(locate_names)
       expect(stage_tools[:swe_bench_reproduce].map(&:tool_name)).to match_array(reproduce_names)
       expect(stage_tools[:swe_bench_patch_and_verify].map(&:tool_name)).to match_array(patch_names)
@@ -206,6 +220,48 @@ RSpec.describe Dalembert::HubExtension do
       expect(session.agent.max_turns).to eq(120)
       expect(session.resolved_cloud_tools).to eq([])
       expect(session.agent.phase_tools_for(:patch_and_verify).size).to eq(11)
+    end
+
+    it "forwards guardrails: false from init payload and streams token_usage events + [TOKEN_USAGE] thoughts" do
+      allow(Dalembert::Agent).to receive(:new).and_wrap_original do |orig, **kwargs|
+        agent = orig.call(**kwargs)
+        llm = agent.llm
+        allow(llm).to receive(:call_with_system).and_return(
+          OpenStruct.new(usage: { prompt_tokens: 100, completion_tokens: 25, total_tokens: 125 })
+        )
+        allow(agent).to receive(:execute) do
+          llm.call_with_system("sys", ["msg"])
+          "Done #{kwargs[:name]}"
+        end
+        agent
+      end
+
+      init_with_guardrails_off = JSON.generate(
+        type: "init",
+        mode: "swe_bench",
+        model: "hy4",
+        guardrails: false,
+        prompt: "Fix bug",
+        tools: engine_edge_tool_schemas
+      )
+
+      session.handle_message(init_with_guardrails_off)
+      session.thread.join
+
+      expect(session.agent.guardrails).to be false
+
+      decoded = sent_frames.map { |f| decode_frame(f) }
+      token_events = decoded.select { |f| f[:type].to_s == "stream_event" && f[:event].to_s == "token_usage" }
+      expect(token_events.size).to eq(4)
+      expect(token_events.last[:data][:scope]).to eq("workflow")
+      expect(token_events.last[:data][:guardrails]).to be false
+      expect(token_events.last[:data][:total_tokens]).to eq(375)
+
+      thought_texts = decoded
+                      .select { |f| f[:type].to_s == "stream_event" && f[:event].to_s == "thought" }
+                      .map { |f| f[:data].to_s }
+                      .join
+      expect(thought_texts).to include("[TOKEN_USAGE] ")
     end
   end
 
