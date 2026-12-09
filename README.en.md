@@ -21,6 +21,7 @@ Built on top of the Descartes ecosystem:
 
 Designed to be paired with:
 - ⚡ **[EnginEdge](https://github.com/catclever/EnginEdge)**: The ultra-fast native edge executor written in Rust — local MCP stdio server, Tree-sitter AST engine, security chroot jail, and real-time cloud WebSocket bridge.
+- 🔬 **[Duhem](https://github.com/catclever/Duhem)**: The independent evaluation & behavioral forensics lab (SWE-bench Verified & failure attribution).
 
 ---
 
@@ -156,6 +157,16 @@ Descartes::Body.define(:research_cluster) do
   end
 end
 ```
+
+---
+
+## 📊 Benchmarks & Behavioral Evaluation
+
+Independently evaluated via **[Duhem](https://github.com/catclever/Duhem)** on **SWE-bench Verified** (driving Dalembert's 3-stage `:locate` → `:reproduce` → `:patch_and_verify` state machine with EnginEdge in isolated Modal Cloud sandboxes):
+
+- **`deepseek-v4.1-flash`** (12-repo stratified sample, `seed=42`, `max_turns=120`): **`75.0%` (`9/12`)** (`81.8%` excluding upstream `SWE-bench#701` `psf__requests-1766`) and **`70.8%` (`17/24`)** on the 24-task stratified cohort (`73.9%` valid-sample Pass@1).
+
+All evaluation harnesses, per-instance results, and behavioral pathology analyses live in **[catclever/Duhem](https://github.com/catclever/Duhem)** ([2026-11 Baseline Report](https://github.com/catclever/Duhem/blob/main/reports/2026-11_swe_bench_verified_v3_baseline.md)).
 
 ---
 

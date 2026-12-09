@@ -22,6 +22,9 @@
 配合使用的原生边缘执行体：
 - ⚡ **[EnginEdge](https://github.com/catclever/EnginEdge)**：用 Rust 编写的高性能原生边缘执行体——提供本地 MCP stdio 服务、Tree-sitter AST 解析引擎、沙箱隔离以及实时云端 WebSocket 桥接。
 
+配套的独立评测与行为显微镜：
+- 🔬 **[Duhem](https://github.com/catclever/Duhem)**：独立负责 SWE-bench Verified 沙箱评测、失败归因与轨迹病理诊断。
+
 ---
 
 ## 🌌 完整组件：“灵肉分离模式”（Soul in Cloud, Body at Edge）
@@ -156,6 +159,16 @@ Descartes::Body.define(:research_cluster) do
   end
 end
 ```
+
+---
+
+## 📊 基准评测与行为诊断
+
+通过独立评测仓库 **[Duhem](https://github.com/catclever/Duhem)** 在 **SWE-bench Verified** 上对 `Dalembert` 三阶段状态机（`:locate` → `:reproduce` → `:patch_and_verify` + `EnginEdge`）进行的分层基准验证显示：
+
+- **`deepseek-v4.1-flash`**（12 仓库分层抽样，`seed=42`，`max_turns=120`）：12 题基线 Pass@1 为 **`75.0%` (`9/12`)**（剔除上游坏题 `SWE-bench#701` `psf__requests-1766` 后有效题 **`81.8%`**），扩展至 24 题集为 **`70.8%` (`17/24`)**（有效题 `73.9%`）。
+
+完整的 Python/Modal 评测脚手架、逐题战绩与离线轨迹尸检报告均已独立托管于 **[catclever/Duhem](https://github.com/catclever/Duhem)**（[2026-11 基线汇总报告](https://github.com/catclever/Duhem/blob/main/reports/2026-11_swe_bench_verified_v3_baseline.md)）。
 
 ---
 

@@ -18,9 +18,4 @@ llm.local.yml
 .vscode/
 .ruby-lsp/
 
-benchmarks/swe_bench/.venv/
-benchmarks/swe_bench/runs/
-benchmarks/swe_bench/*.jsonl
-__pycache__/
-*.py[cod]
 *.bak*

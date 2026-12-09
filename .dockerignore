@@ -1,6 +1,5 @@
 .git
 spec
-benchmarks
 knowledge_vault
 .bundle
 vendor/bundle
