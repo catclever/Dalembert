@@ -878,9 +878,9 @@ module Dalembert
         target
       end
 
-      def emit_stage_token_usage(stage, stats)
+      def emit_stage_token_usage(stage, stats, scope: "stage")
         payload = {
-          scope: "stage",
+          scope: scope,
           stage: stage.to_s,
           llm_calls: stats[:llm_calls],
           reported_calls: stats[:reported_calls],
@@ -914,6 +914,7 @@ module Dalembert
         return false if error_response?(res3) || max_turns_exceeded?(res3)
         return false unless state3.has_edits
         return false if state3.verified_repo_tests_after_latest_edit
+        return false if @soft_deadline_secs.to_f > 0.0 && (@clock_fn.call - state3.started_at).to_f >= @soft_deadline_secs
 
         remaining_after_stage3 >= @sibling_gate_min_remaining
       end
@@ -1012,6 +1013,10 @@ module Dalembert
               token_usage[:prompt_tokens] += usage[:prompt_tokens]
               token_usage[:completion_tokens] += usage[:completion_tokens]
               token_usage[:total_tokens] += usage[:total_tokens]
+            end
+
+            if stage == :patch_and_verify && token_usage[:reported_calls].positive? && (llm_calls % 5).zero?
+              workflow_ref.send(:emit_stage_token_usage, stage, token_usage, scope: "heartbeat")
             end
 
             response

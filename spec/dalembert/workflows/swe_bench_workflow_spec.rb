@@ -1336,6 +1336,65 @@ RSpec.describe Dalembert::Workflows::SweBenchWorkflow do
         expect(stage3_prompts[12]).not_to include("CONVERGE_AND_SUBMIT")
         expect(stage3_prompts[13]).to include("[RUNTIME GUARDRAIL: CONVERGE_AND_SUBMIT]")
       end
+
+      it "skips SIBLING_REGRESSION_GATE when Stage 3 elapsed time has reached soft_deadline_secs" do
+        fake_now = 100.0
+        wf = described_class.new(
+          tools: all_local_tools,
+          cloud_tools: [],
+          max_turns: 40,
+          soft_deadline_secs: 540.0,
+          clock_fn: -> { fake_now }
+        )
+        patch_calls = 0
+
+        allow(Dalembert::Agent).to receive(:new).and_wrap_original { |orig, **kwargs|
+          agent = orig.call(**kwargs)
+          allow(agent).to receive(:execute) do
+            if kwargs[:name] == :swe_bench_patch_and_verify
+              patch_calls += 1
+              agent.send(:emit, :tool_call_start, { tool: "edit_file", args: { "path" => "app.py" } })
+              agent.send(:emit, :tool_call_end, { tool: "edit_file", result: "ok" })
+              fake_now += 560.0
+            end
+            "Done"
+          end
+          agent
+        }
+
+        wf.execute(context, "Fix")
+        expect(patch_calls).to eq(1)
+      end
+
+      it "emits cumulative-in-stage heartbeat [TOKEN_USAGE] every 5 Stage 3 LLM calls" do
+        wf = described_class.new(tools: all_local_tools, cloud_tools: [], max_turns: 30)
+        thoughts = []
+        wf.on(:thought) { |t| thoughts << t }
+
+        usage_struct = Struct.new(:prompt_tokens, :completion_tokens, :total_tokens)
+        resp_class = Struct.new(:content, :usage)
+
+        allow(Dalembert::Agent).to receive(:new).and_wrap_original { |orig, **kwargs|
+          agent = orig.call(**kwargs)
+          llm = agent.llm
+          allow(llm).to receive(:call_with_system) do |_sys, _msgs, **_opts|
+            resp_class.new("ok", usage_struct.new(100, 20, 120))
+          end
+          allow(agent).to receive(:execute) do
+            if kwargs[:name] == :swe_bench_patch_and_verify
+              6.times { llm.call_with_system("base", ["m"]) }
+            end
+            "Done"
+          end
+          agent
+        }
+
+        wf.execute(context, "Fix")
+        heartbeats = thoughts.select { |t| t.include?('"scope":"heartbeat"') && t.include?('"stage":"patch_and_verify"') }
+        expect(heartbeats.size).to eq(1)
+        expect(heartbeats.first).to include('"llm_calls":5')
+        expect(heartbeats.first).to include('"total_tokens":600')
+      end
     end
   end
 end
